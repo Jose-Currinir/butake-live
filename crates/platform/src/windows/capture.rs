@@ -1,8 +1,5 @@
-//! Captura en Windows: micrófonos y audio del sistema con WASAPI.
-//!
-//! TODO(windows): pantallas y ventanas con Windows.Graphics.Capture
-//! (`GraphicsCaptureItem` + `Direct3D11CaptureFramePool`) y cámaras con Media
-//! Foundation (`IMFSourceReader`).
+//! Captura de audio en Windows: micrófonos y audio del sistema con WASAPI.
+//! Las pantallas y ventanas están en `screen.rs`, y las cámaras en `camera.rs`.
 //!
 //! El audio se pide siempre en float de 32 bits, estéreo y a 48 kHz (el
 //! formato del mezclador) con `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`: Windows
@@ -118,12 +115,12 @@ pub struct Device {
     pub name: String,
 }
 
+/// Sólo audio: las cámaras se listan en `camera::cameras`.
 fn flow(video: bool) -> Option<EDataFlow> {
-    // TODO(windows): cámaras con Media Foundation.
     (!video).then_some(eCapture)
 }
 
-/// Micrófonos activos (`video = false`). Las cámaras aún no se enumeran.
+/// Micrófonos activos (`video = false`; las cámaras, en `camera::cameras`).
 pub fn list_devices(video: bool) -> Vec<Device> {
     let Some(flow) = flow(video) else { return Vec::new() };
     let list = || -> windows::core::Result<Vec<Device>> {
