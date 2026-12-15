@@ -1,0 +1,30 @@
+// Recursos del ejecutable de Windows. Se compila desde build.rs.
+#include <winver.h>
+
+1 ICON "butake-live.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0,4,0,0
+PRODUCTVERSION 0,4,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Butake Live"
+            VALUE "FileDescription", "Butake Live"
+            VALUE "FileVersion", "0.4.0"
+            VALUE "InternalName", "butake-live"
+            VALUE "LegalCopyright", "GPL-3.0. Based on Midulive by midudev (https://github.com/midudev/midulive)"
+            VALUE "OriginalFilename", "butake-live.exe"
+            VALUE "ProductName", "Butake Live"
+            VALUE "ProductVersion", "0.4.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -6,11 +6,24 @@ const BUILD_SETTINGS: [&str; 3] =
 fn main() {
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
 
-    // Incrusta Info.plist en el binario para que macOS muestre los diálogos de
-    // permisos (cámara, micrófono) también al ejecutar con `cargo run`, sin bundle.
-    let plist = root.join("resources/Info.plist");
-    println!("cargo:rerun-if-changed={}", plist.display());
-    println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        // Incrusta Info.plist en el binario para que macOS muestre los diálogos de
+        // permisos (cámara, micrófono) también al ejecutar con `cargo run`, sin bundle.
+        Ok("macos") => {
+            let plist = root.join("resources/Info.plist");
+            println!("cargo:rerun-if-changed={}", plist.display());
+            println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
+        }
+        // Icono y datos de versión del .exe. El manifiesto (DPI, controles
+        // comunes) lo incrusta GPUI (feature `windows-manifest`).
+        Ok("windows") => {
+            let rc = root.join("resources/windows/butake-live.rc");
+            println!("cargo:rerun-if-changed={}", rc.display());
+            println!("cargo:rerun-if-changed={}", root.join("resources/windows/butake-live.ico").display());
+            embed_resource::compile(&rc, embed_resource::NONE).manifest_optional().expect("recursos de Windows");
+        }
+        _ => {}
+    }
 
     // Lo que ya viene en el entorno manda sobre `.env.local`. Si el archivo no
     // existe no se vigila (Cargo recompilaría siempre): tras crearlo, `touch build.rs`.

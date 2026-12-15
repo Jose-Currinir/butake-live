@@ -4,6 +4,8 @@
 //! Butake Live: alternativa nativa a OBS para macOS y Windows. Todo el código `unsafe` (FFI con
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
+// En Windows, sin consola en las versiones de release (sí en debug, para ver el registro).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 // Mientras el motor de Windows es un esqueleto, los módulos comunes (RTMP,
 // grabación, Enhanced Broadcasting…) compilan pero nadie los llama todavía.
 // Quitar en cuanto `engine/windows/core.rs` emita (ver docs/WINDOWS.md).
