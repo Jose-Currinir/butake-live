@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-pub use super::keyframe::{KeyframeNeed, KeyframeRequester};
+pub use super::keyframe::{FrameTick, KeyframeClock, KeyframeNeed, KeyframeRequester};
 
 #[derive(Clone, Debug)]
 pub struct VideoEncoderConfig {
@@ -49,6 +49,9 @@ pub struct VideoEncoder {
     /// Hay que forzar un keyframe en el siguiente fotograma.
     keyframe: AtomicBool,
     encoded: Arc<AtomicU64>,
+    /// Calidades de Twitch Enhanced: los keyframes los decide un reloj común
+    /// (todas en el mismo fotograma del lienzo), con su intervalo en segundos.
+    group: Option<(Arc<KeyframeClock>, u32)>,
 }
 
 /// Lo que comparte el codificador con el hilo que lo recrea.
@@ -62,11 +65,13 @@ struct Shared {
     failures: AtomicU32,
     /// Fotogramas que se perdieron mientras no había codificador.
     lost: AtomicU64,
+    /// Pista de la conexión multipista (0 sin Twitch Enhanced).
+    track: u8,
 }
 
 /// Paquetes FLV a partir de lo que sale de Media Foundation. Cada codificador
 /// nuevo vuelve a mandar su configuración (SPS y PPS).
-fn packetizer(sink: Arc<PacketSink>, counter: Arc<AtomicU64>, hevc: bool) -> EncodedSink {
+fn packetizer(sink: Arc<PacketSink>, counter: Arc<AtomicU64>, hevc: bool, track: u8) -> EncodedSink {
     let mut last_config: Option<Vec<u8>> = None;
     Box::new(move |frame: Encoded| {
         let avcc = if hevc { annexb::to_hvcc(&frame.annexb) } else { annexb::to_avcc(&frame.annexb) };
@@ -74,7 +79,7 @@ fn packetizer(sink: Arc<PacketSink>, counter: Arc<AtomicU64>, hevc: bool) -> Enc
         if let Some(config) = avcc.config
             && last_config.as_ref() != Some(&config)
         {
-            let mut header = flv::video_sequence_header_track(&config, hevc, 0);
+            let mut header = flv::video_sequence_header_track(&config, hevc, track);
             header.ts_ms = ts_ms;
             sink(header);
             last_config = Some(config);
@@ -83,7 +88,7 @@ fn packetizer(sink: Arc<PacketSink>, counter: Arc<AtomicU64>, hevc: bool) -> Enc
         if last_config.is_none() || avcc.data.is_empty() {
             return;
         }
-        let packet = flv::video_frame_track(avcc.data.len(), frame.keyframe, ts_ms, 0, hevc, 0, |body| {
+        let packet = flv::video_frame_track(avcc.data.len(), frame.keyframe, ts_ms, 0, hevc, track, |body| {
             body.extend_from_slice(&avcc.data);
             true
         });
@@ -96,13 +101,32 @@ fn packetizer(sink: Arc<PacketSink>, counter: Arc<AtomicU64>, hevc: bool) -> Enc
 
 impl VideoEncoder {
     pub fn new(cfg: &VideoEncoderConfig, sink: PacketSink) -> Result<Self> {
+        Self::open(cfg, 0, sink, None)
+    }
+
+    /// Una calidad de Twitch Enhanced: pista `track` de la conexión
+    /// multipista, con los keyframes de `keyframes` (comunes a todas). La
+    /// imagen le llega ya escalada a su tamaño (`_input_size` es el del lienzo).
+    pub fn new_in_group(
+        cfg: &VideoEncoderConfig,
+        track: u8,
+        _input_size: (u32, u32),
+        sink: PacketSink,
+        keyframes: Arc<KeyframeClock>,
+    ) -> Result<Self> {
+        Self::open(cfg, track, sink, Some((keyframes, cfg.keyframe_sec.clamp(1, 10))))
+    }
+
+    fn open(cfg: &VideoEncoderConfig, track: u8, sink: PacketSink, group: Option<(Arc<KeyframeClock>, u32)>) -> Result<Self> {
         let mut h264 = H264Config {
             // NV12 necesita ancho y alto pares.
             width: cfg.width & !1,
             height: cfg.height & !1,
             fps: cfg.fps.max(1),
             bitrate_kbps: cfg.bitrate_kbps,
-            gop_frames: (cfg.keyframe_sec.max(1) * cfg.fps.max(1)).max(1),
+            // En grupo, los keyframes los fuerza el reloj común: el GOP propio
+            // del codificador, más largo, no llega a saltar.
+            gop_frames: (cfg.keyframe_sec.max(1) * cfg.fps.max(1) * if group.is_some() { 3 } else { 1 }).max(1),
             hardware: cfg.kind != EncoderKind::H264Software,
             profile: match cfg.profile {
                 H264Profile::Baseline => Profile::Baseline,
@@ -116,12 +140,12 @@ impl VideoEncoder {
         };
         let encoded = Arc::new(AtomicU64::new(0));
         let sink = Arc::new(sink);
-        let encoder = match H264Encoder::start(&h264, packetizer(sink.clone(), encoded.clone(), h264.hevc)) {
+        let encoder = match H264Encoder::start(&h264, packetizer(sink.clone(), encoded.clone(), h264.hevc, track)) {
             Ok(encoder) => encoder,
             Err(e) if h264.hevc => {
                 log::warn!("Sin codificador HEVC en este equipo ({e}): se codifica en H.264");
                 h264.hevc = false;
-                H264Encoder::start(&h264, packetizer(sink.clone(), encoded.clone(), false)).map_err(|e| anyhow!("H.264: {e}"))?
+                H264Encoder::start(&h264, packetizer(sink.clone(), encoded.clone(), false, track)).map_err(|e| anyhow!("H.264: {e}"))?
             }
             Err(e) => return Err(anyhow!("H.264: {e}")),
         };
@@ -134,8 +158,9 @@ impl VideoEncoder {
             last_rebuild: Mutex::new(None),
             failures: AtomicU32::new(0),
             lost: AtomicU64::new(0),
+            track,
         });
-        Ok(Self { shared, bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps), keyframe: AtomicBool::new(true), encoded })
+        Ok(Self { shared, bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps), keyframe: AtomicBool::new(true), encoded, group })
     }
 
     fn current(&self) -> Arc<H264Encoder> {
@@ -188,6 +213,10 @@ impl VideoEncoder {
             return;
         }
         self.keyframe.store(true, Ordering::Relaxed);
+        // El nuevo empieza con keyframe: en grupo, todas las calidades con él.
+        if let Some((clock, _)) = &self.group {
+            clock.request(KeyframeNeed::Now);
+        }
         let shared = shared.clone();
         platform::process::spawn_detached("butake-live-encoder-rebuild", move || {
             let failures = shared.failures.fetch_add(1, Ordering::Relaxed) + 1;
@@ -197,7 +226,7 @@ impl VideoEncoder {
                 config.hardware = false;
                 shared.config.lock().hardware = false;
             }
-            match H264Encoder::start(&config, packetizer(shared.sink.clone(), shared.encoded.clone(), config.hevc)) {
+            match H264Encoder::start(&config, packetizer(shared.sink.clone(), shared.encoded.clone(), config.hevc, shared.track)) {
                 Ok(encoder) => {
                     log::warn!("Codificador de vídeo recreado ({})", encoder.name());
                     let old = std::mem::replace(&mut *shared.encoder.lock(), Arc::new(encoder));
@@ -212,20 +241,33 @@ impl VideoEncoder {
     /// Un keyframe en el siguiente fotograma (`Now`) o en el siguiente GOP
     /// (`Recovery`: forzarlo lo pagaría en calidad todo el directo).
     pub fn request(&self, need: KeyframeNeed) {
-        if need == KeyframeNeed::Now {
-            self.keyframe.store(true, Ordering::Relaxed);
+        match &self.group {
+            Some((clock, _)) => clock.request(need),
+            None if need == KeyframeNeed::Now => self.keyframe.store(true, Ordering::Relaxed),
+            None => {}
         }
     }
 
     /// Codifica un fotograma NV12 de `pts_ms` (desde que empezó la sesión).
     pub fn encode_nv12(&self, nv12: Vec<u8>, pts_ms: u64, duration_ms: u64) -> bool {
+        self.encode_nv12_at(nv12, pts_ms, duration_ms, None)
+    }
+
+    /// Como `encode_nv12`, en el tick `tick` del lienzo: en grupo (Twitch
+    /// Enhanced), el reloj común decide si lleva keyframe.
+    pub fn encode_nv12_at(&self, nv12: Vec<u8>, pts_ms: u64, duration_ms: u64, tick: Option<FrameTick>) -> bool {
         self.rebuild_if_failed();
         let encoder = self.current();
+        // Se decide aunque se pierda el fotograma: el reloj es común.
+        let scheduled = match (&self.group, tick) {
+            (Some((clock, sec)), Some(tick)) => clock.decide(tick, *sec),
+            _ => false,
+        };
         if encoder.has_failed() {
             self.shared.lost.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let keyframe = self.keyframe.swap(false, Ordering::Relaxed);
+        let keyframe = self.keyframe.swap(false, Ordering::Relaxed) || scheduled;
         let accepted = encoder.submit(nv12, pts_ms as i64 * 10_000, duration_ms.max(1) as i64 * 10_000, keyframe);
         if !accepted && keyframe {
             self.keyframe.store(true, Ordering::Relaxed);

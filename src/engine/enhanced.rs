@@ -108,6 +108,7 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
     });
     #[cfg(windows)]
     let (os_version_string, release) = (system::os_version(), "unknown");
+    let (gpus, gpu_index) = gpus(&cpu);
     json!({
         "service": "IVS",
         "schema_version": "2025-01-25",
@@ -136,21 +137,13 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
                 "arm": cfg!(target_arch = "aarch64"),
                 "armEmulation": false,
             },
-            // Apple Silicon: la GPU es la del SoC (vendor_id 0x106b es Apple).
-            "gpu": [{
-                "model": cpu,
-                "vendor_id": 0x106b,
-                "device_id": 0,
-                "dedicated_video_memory": 0,
-                "shared_system_memory": 0,
-                "driver_version": null,
-            }],
+            "gpu": gpus,
         },
         "preferences": {
             "maximum_aggregate_bitrate": null,
             "maximum_video_tracks": null,
             "vod_track_audio": false,
-            "composition_gpu_index": 0,
+            "composition_gpu_index": gpu_index,
             "audio_samples_per_sec": 48000,
             "audio_channels": 2,
             "audio_max_buffering_ms": 1000,
@@ -164,6 +157,42 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
             })).collect::<Vec<_>>(),
         },
     })
+}
+
+/// Las tarjetas gráficas para Twitch y cuál compone. Twitch elige los
+/// codificadores según su fabricante (en Windows, NVENC, AMF o Quick Sync).
+#[cfg(target_os = "macos")]
+fn gpus(cpu: &str) -> (serde_json::Value, usize) {
+    // Apple Silicon: la GPU es la del SoC (vendor_id 0x106b es Apple).
+    let gpu = json!({
+        "model": cpu,
+        "vendor_id": 0x106b,
+        "device_id": 0,
+        "dedicated_video_memory": 0,
+        "shared_system_memory": 0,
+        "driver_version": null,
+    });
+    (json!([gpu]), 0)
+}
+
+#[cfg(windows)]
+fn gpus(_cpu: &str) -> (serde_json::Value, usize) {
+    let adapters = platform::d3d::adapter_infos();
+    let index = adapters.iter().position(|a| a.in_use).unwrap_or(0);
+    let list: Vec<_> = adapters
+        .iter()
+        .map(|a| {
+            json!({
+                "model": a.name,
+                "vendor_id": a.vendor_id,
+                "device_id": a.device_id,
+                "dedicated_video_memory": a.dedicated_memory,
+                "shared_system_memory": a.shared_memory,
+                "driver_version": null,
+            })
+        })
+        .collect();
+    (json!(list), index)
 }
 
 // ---------- Respuesta ----------
@@ -323,9 +352,38 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
     Ok(Plan { server: server.to_string(), key, tracks, warning })
 }
 
-/// Tipo de codificador que pide Twitch → el de VideoToolbox equivalente. Sólo los de
-/// VideoToolbox (o el códec a secas): un x264 no se puede cumplir por hardware.
+/// Tipo de codificador que pide Twitch → el equivalente de este sistema.
+/// macOS: sólo los de VideoToolbox (o el códec a secas): un x264 no se puede
+/// cumplir por hardware.
+#[cfg_attr(windows, allow(dead_code))]
 fn encoder_kind(requested: &str) -> Option<EncoderKind> {
+    #[cfg(windows)]
+    return windows_encoder_kind(requested);
+    #[cfg(not(windows))]
+    apple_encoder_kind(requested)
+}
+
+/// Windows: Twitch pide los nombres de OBS (`jim_nvenc`, `jim_hevc_nvenc`,
+/// `h264_texture_amf`, `h265_texture_amf`, `obs_qsv11_v2`, `obs_qsv11_hevc`,
+/// `obs_x264`…). Media Foundation cumple con el codificador de la GPU (o el
+/// de Microsoft) el códec, el tamaño, el bitrate y el intervalo de keyframes,
+/// que es lo que Twitch comprueba. AV1 no se hace.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_encoder_kind(requested: &str) -> Option<EncoderKind> {
+    let t = requested.to_ascii_lowercase();
+    if t.contains("av1") {
+        None
+    } else if t.contains("hevc") || t.contains("h265") || t.contains("265") {
+        Some(EncoderKind::HevcHardware)
+    } else if ["nvenc", "amf", "qsv", "x264", "avc", "h264"].iter().any(|k| t.contains(k)) {
+        Some(EncoderKind::H264Hardware)
+    } else {
+        apple_encoder_kind(requested)
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn apple_encoder_kind(requested: &str) -> Option<EncoderKind> {
     let t = requested.to_ascii_lowercase();
     let codec = match t.strip_prefix("com.apple.videotoolbox.videoencoder.") {
         Some(rest) => rest.rsplit('.').next().unwrap_or_default(),
@@ -514,14 +572,32 @@ mod tests {
         let config: Config = serde_json::from_str(r#"{"status": {"result": "warning"}}"#).unwrap();
         assert!(plan(config, "k", &canvases()).is_err());
         let mut config: Config = serde_json::from_str(DUAL).unwrap();
-        config.encoder_configurations[0].kind = "obs_x264".into();
-        assert!(plan(config, "k", &canvases()).is_err(), "sólo codificadores por hardware de VideoToolbox");
+        config.encoder_configurations[0].kind = if cfg!(windows) { "jim_av1_nvenc" } else { "obs_x264" }.into();
+        assert!(plan(config, "k", &canvases()).is_err(), "sólo codificadores que este sistema puede cumplir");
     }
 
     #[test]
     fn clave_sin_consulta() {
         assert_eq!(with_config_id("live_x", "live_x", "id"), "live_x?clientConfigId=id");
         assert_eq!(with_config_id("live_x", "live_x", ""), "live_x");
+    }
+
+    #[test]
+    fn los_codificadores_de_windows() {
+        for (name, kind) in [
+            ("jim_nvenc", Some(EncoderKind::H264Hardware)),
+            ("ffmpeg_nvenc", Some(EncoderKind::H264Hardware)),
+            ("jim_hevc_nvenc", Some(EncoderKind::HevcHardware)),
+            ("h264_texture_amf", Some(EncoderKind::H264Hardware)),
+            ("h265_texture_amf", Some(EncoderKind::HevcHardware)),
+            ("obs_qsv11_v2", Some(EncoderKind::H264Hardware)),
+            ("obs_qsv11_hevc", Some(EncoderKind::HevcHardware)),
+            ("obs_x264", Some(EncoderKind::H264Hardware)),
+            ("jim_av1_nvenc", None),
+            ("com.apple.videotoolbox.videoencoder.ave.avc", Some(EncoderKind::H264Hardware)),
+        ] {
+            assert_eq!(windows_encoder_kind(name), kind, "{name}");
+        }
     }
 
     #[test]

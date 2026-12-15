@@ -9,8 +9,7 @@
 //! codificador H.264 de Media Foundation. Los paquetes van a los módulos
 //! comunes (`hub`, `output`, `rtmp`, `recorder`), como en macOS.
 //!
-//! Diferencias con macOS: sin Twitch Enhanced Broadcasting (esos destinos van
-//! por RTMP normal) y sin HEVC.
+//! Twitch Enhanced Broadcasting está en `enhanced_session.rs`.
 //!
 //! Lo que falta está en `docs/WINDOWS.md`.
 
@@ -49,6 +48,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const PREVIEW_STALE_NS: u64 = 1_500_000_000;
 /// Cada cuánto se avisa a la interfaz mientras nadie pinta el preview.
 const PREVIEW_POKE: Duration = Duration::from_millis(700);
+
+#[path = "enhanced_session.rs"]
+mod enhanced_session;
+
+fn lcm(a: u64, b: u64) -> u64 {
+    fn gcd(a: u64, b: u64) -> u64 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    a / gcd(a, b).max(1) * b
+}
 
 fn ix(canvas: Canvas) -> usize {
     match canvas {
@@ -92,6 +101,8 @@ struct Inner {
     /// Lo que codifica el hilo del compositor: se publica al cambiar la sesión.
     encoding: Mutex<Option<Arc<Encoding>>>,
     output_workers: OutputWorkers,
+    /// Twitch Enhanced Broadcasting: la configuración que se espera y su estado.
+    enhanced: enhanced_session::Shared,
     stream_started: Mutex<Option<Instant>>,
     record_started: Mutex<Option<Instant>>,
     record_path: Mutex<Option<PathBuf>>,
@@ -153,6 +164,8 @@ struct Session {
     pipelines: [Option<Pipeline>; 2],
     /// Codificador propio de la grabación cuando su calidad no es la del directo.
     recording: Option<Pipeline>,
+    /// Twitch Enhanced Broadcasting: sus calidades y su conexión.
+    enhanced: Option<enhanced_session::Enhanced>,
     audio: Arc<AudioFanout>,
     started: Instant,
 }
@@ -161,14 +174,52 @@ impl Session {
     fn all(&self) -> impl Iterator<Item = &Pipeline> {
         self.pipelines.iter().flatten().chain(self.recording.iter())
     }
+
+    /// No queda nada que codificar.
+    fn is_empty(&self) -> bool {
+        self.all().next().is_none() && self.enhanced.is_none()
+    }
+
+    fn uses_vertical(&self) -> bool {
+        self.pipelines[1].is_some() || self.enhanced.as_ref().is_some_and(|e| e.uses_vertical())
+    }
+}
+
+/// Destinos de un emisor en las estadísticas.
+fn add_destinations(stats: &mut Stats, broadcaster: &Broadcaster) {
+    for status in broadcaster.statuses() {
+        let kbps = status.kbps.load(Ordering::Relaxed);
+        stats.total_kbps += kbps;
+        stats.dests.push(DestStats {
+            id: status.id,
+            state: Some(status.state()),
+            kbps,
+            dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
+            total_frames: status.total_frames.load(Ordering::Relaxed),
+        });
+    }
 }
 
 /// Instantánea para el hilo del compositor: qué codificar y desde cuándo.
 struct Encoding {
     started: Instant,
-    /// Lienzo, codificador y, si es de la emisión (no de la grabación), su
-    /// reparto: está en directo mientras tiene emisor.
-    targets: Vec<(Canvas, Arc<VideoEncoder>, Option<Arc<Hub>>)>,
+    targets: Vec<Target>,
+}
+
+/// Un codificador que alimenta un lienzo.
+struct Target {
+    canvas: Canvas,
+    encoder: Arc<VideoEncoder>,
+    /// Su reparto si es de la emisión (no de la grabación): está en directo
+    /// mientras tiene emisor.
+    hub: Option<Arc<Hub>>,
+    /// Tamaño al que codifica (el del lienzo, o el de una calidad de Twitch).
+    size: (u32, u32),
+    /// Codifica uno de cada tantos ticks del lienzo (calidades de Twitch a menos fps).
+    divisor: u32,
+    /// Calidad de Twitch Enhanced: lleva lo que sólo sale en Twitch (la alerta)
+    /// y sus keyframes los decide el reloj común.
+    twitch: bool,
 }
 
 /// Cambio de escena en curso.
@@ -263,8 +314,11 @@ fn spawn_bitrate(weak: std::sync::Weak<Inner>) {
                 break;
             }
             let now = Instant::now();
+            // Twitch Enhanced cuya conexión se rindió: se vuelve a pedir su configuración.
+            Engine { inner: inner.clone() }.revive_enhanced();
             let session = inner.session.lock();
             let Some(session) = session.as_ref() else { continue };
+            enhanced_session::adapt_enhanced(session, now);
             for pipeline in session.pipelines.iter().flatten() {
                 let Some(governor) = &pipeline.governor else { continue };
                 let broadcaster = pipeline.hub.broadcaster.read();
@@ -301,8 +355,8 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
         // último fotograma salga de las lecturas en vuelo.
         let mut preview_settle = [0u8; 2];
         let mut last_preview_size = [(0u32, 0u32); 2];
-        // NV12 por lienzo y versión (programa, con alerta), reutilizados.
-        let mut nv12_out: [[Vec<u8>; 2]; 2] = Default::default();
+        // NV12 por lienzo, versión (programa, con alerta), tamaño y divisor, reutilizados.
+        let mut nv12_out: HashMap<(usize, usize, (u32, u32), u32), Vec<u8>> = HashMap::new();
         // `started` de la sesión que se codificaba en el tick anterior.
         let mut was_encoding = None;
         let (mut fps_window, mut fps_frames) = (Instant::now(), 0u32);
@@ -373,13 +427,13 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
             };
             if was_encoding.is_some() && !same_session {
                 compositors.iter_mut().flatten().for_each(Compositor::stop_encoding);
-                nv12_out = Default::default();
+                nv12_out.clear();
             }
             was_encoding = encoding.as_ref().map(|e| e.started);
             let mut canvases = if visible { inner.preview_canvases.lock().clone() } else { Vec::new() };
-            for (canvas, _, _) in encoding.iter().flat_map(|e| &e.targets) {
-                if !canvases.contains(canvas) {
-                    canvases.push(*canvas);
+            for target in encoding.iter().flat_map(|e| &e.targets) {
+                if !canvases.contains(&target.canvas) {
+                    canvases.push(target.canvas);
                 }
             }
             let vertical = *inner.vertical.lock();
@@ -402,7 +456,7 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                 alert: inner.twitch_alert.lock().clone(),
                 live: encoding
                     .as_ref()
-                    .is_some_and(|e| e.targets.iter().any(|t| t.2.as_ref().is_some_and(|h| h.broadcaster.read().is_some()))),
+                    .is_some_and(|e| e.targets.iter().any(|t| t.hub.as_ref().is_some_and(|h| h.broadcaster.read().is_some()))),
             };
             let twitch = inner.twitch_dests.lock().clone();
             let slots: HashMap<CaptureKey, Arc<FrameSlot>> =
@@ -462,25 +516,44 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                     // Durante una transición no, como en macOS.
                     let twitch_only = !dests.is_empty() && dests.iter().all(|t| *t) && transition.is_none();
                     let pts_ms = started.saturating_duration_since(encoding.started).as_millis() as u64;
-                    let duration_ms = (1000 / u64::from(fps)).max(1);
-                    // Cada versión se convierte y se lee una vez por ciclo; la
-                    // lectura es la de uno o dos ciclos antes, con su pts.
-                    let mut read: [Option<Option<u64>>; 2] = [None, None];
-                    for (_, encoder, hub) in encoding.targets.iter().filter(|(c, _, _)| *c == canvas) {
-                        let live = hub.as_ref().is_some_and(|h| h.broadcaster.read().is_some());
-                        let alert_image = alert.as_ref().filter(|(_, test)| live && twitch_only && !test).map(|(image, _)| image);
+                    let targets: Vec<&Target> = encoding.targets.iter().filter(|t| t.canvas == canvas).collect();
+                    // Un GOP sólo empieza en ticks que reciben todas las calidades del lienzo.
+                    let align = targets.iter().fold(1u64, |a, t| lcm(a, u64::from(t.divisor.max(1))));
+                    let tick = super::video_encoder::FrameTick { index, fps, align };
+                    // Cada versión (con o sin alerta, tamaño, divisor) se convierte y
+                    // se lee una vez por ciclo; la lectura es la de uno o dos antes, con su pts.
+                    let mut read: Vec<((usize, (u32, u32), u32), Option<u64>)> = Vec::new();
+                    for target in targets {
+                        let divisor = target.divisor.max(1);
+                        if !index.is_multiple_of(u64::from(divisor)) {
+                            continue;
+                        }
+                        let live = target.hub.as_ref().is_some_and(|h| h.broadcaster.read().is_some());
+                        let to_twitch = if target.twitch { transition.is_none() } else { twitch_only };
+                        let alert_image = alert.as_ref().filter(|(_, test)| live && to_twitch && !test).map(|(image, _)| image);
                         let (variant, image) = match alert_image {
                             Some(image) => (1, image),
                             None => (0, &program),
                         };
-                        let out = &mut nv12_out[ix(canvas)][variant];
-                        let pts = *read[variant].get_or_insert_with(|| compositor.nv12(image, variant == 1, pts_ms, cycle, out));
+                        let stream = (variant, target.size, divisor);
+                        let out = nv12_out.entry((ix(canvas), variant, target.size, divisor)).or_default();
+                        let pts = match read.iter().find(|(s, _)| *s == stream) {
+                            Some((_, pts)) => *pts,
+                            None => {
+                                // Las de menos fps cuentan sus propios ciclos (de uno en uno).
+                                let cycle = if divisor > 1 { index / u64::from(divisor) } else { cycle };
+                                let pts = compositor.nv12(image, variant == 1, target.size, divisor, pts_ms, cycle, out);
+                                read.push((stream, pts));
+                                pts
+                            }
+                        };
                         if let Some(pts) = pts {
                             // Un búfer que el codificador ya usó: sin reservar memoria nueva.
-                            let mut frame = encoder.spare_buffer();
+                            let mut frame = target.encoder.spare_buffer();
                             frame.clear();
                             frame.extend_from_slice(out);
-                            encoder.encode_nv12(frame, pts, duration_ms);
+                            let duration_ms = (1000 * u64::from(divisor) / u64::from(fps)).max(1);
+                            target.encoder.encode_nv12_at(frame, pts, duration_ms, target.twitch.then_some(tick));
                         }
                     }
                 }
@@ -724,6 +797,7 @@ impl Engine {
             session: Mutex::new(None),
             encoding: Mutex::new(None),
             output_workers: OutputWorkers::default(),
+            enhanced: enhanced_session::Shared::default(),
             stream_started: Mutex::new(None),
             record_started: Mutex::new(None),
             record_path: Mutex::new(None),
@@ -920,7 +994,7 @@ impl Engine {
     /// Activa (con su tamaño) o desactiva el lienzo vertical. Mientras se
     /// emite en vertical no cambia.
     pub fn set_vertical(&self, size: Option<(u32, u32)>) {
-        if self.inner.session.lock().as_ref().is_some_and(|s| s.pipelines[1].is_some()) {
+        if self.inner.session.lock().as_ref().is_some_and(Session::uses_vertical) {
             return;
         }
         *self.inner.vertical.lock() = size;
@@ -1132,7 +1206,7 @@ impl Engine {
             let audio = Arc::new(AudioFanout::default());
             let sink = audio.clone();
             let started = self.inner.mixer.start_encoding(config.output.audio_bitrate_kbps, Box::new(move |pkt| sink.push(pkt)))?;
-            *guard = Some(Session { pipelines: [None, None], recording: None, audio, started });
+            *guard = Some(Session { pipelines: [None, None], recording: None, enhanced: None, audio, started });
         }
         Ok(guard.as_mut().expect("sesión creada"))
     }
@@ -1140,14 +1214,25 @@ impl Engine {
     /// Publica para el hilo del compositor qué codificar.
     fn publish_encoding(&self, session: Option<&Session>) {
         *self.inner.encoding.lock() = session.map(|s| {
-            let mut targets: Vec<(Canvas, Arc<VideoEncoder>, Option<Arc<Hub>>)> = Vec::new();
+            let mut targets = Vec::new();
+            let plain = |canvas, p: &Pipeline, hub: Option<Arc<Hub>>| Target {
+                canvas,
+                encoder: p.encoder.clone(),
+                hub,
+                size: (p.info.width, p.info.height),
+                divisor: 1,
+                twitch: false,
+            };
             for (i, pipeline) in s.pipelines.iter().enumerate() {
                 if let Some(p) = pipeline {
-                    targets.push((if i == 0 { Canvas::Main } else { Canvas::Vertical }, p.encoder.clone(), Some(p.hub.clone())));
+                    targets.push(plain(if i == 0 { Canvas::Main } else { Canvas::Vertical }, p, Some(p.hub.clone())));
                 }
             }
             if let Some(p) = &s.recording {
-                targets.push((Canvas::Main, p.encoder.clone(), None));
+                targets.push(plain(Canvas::Main, p, None));
+            }
+            if let Some(e) = &s.enhanced {
+                targets.extend(e.targets());
             }
             Arc::new(Encoding { started: s.started, targets })
         });
@@ -1242,7 +1327,7 @@ impl Engine {
                 session.audio.remove(&pipeline.hub);
             }
         }
-        if session.all().next().is_none() {
+        if session.is_empty() {
             self.inner.mixer.stop_encoding();
             *guard = None;
         }
@@ -1289,6 +1374,8 @@ impl Engine {
                 "No active destinations with a server and stream key. Set them up in Settings → Stream.",
             ));
         }
+        // Twitch con Enhanced Broadcasting va por su cuenta (su servidor lo da Twitch).
+        let (enhanced, destinations): (Vec<_>, Vec<_>) = destinations.into_iter().partition(|d| d.uses_enhanced(config));
         for dest in &destinations {
             super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
         }
@@ -1326,9 +1413,12 @@ impl Engine {
         *self.inner.twitch_dests.lock() =
             destinations.iter().map(|d| (d.id, (config.dest_canvas(d), d.platform == Platform::Twitch))).collect();
         *self.inner.stream_started.lock() = Some(Instant::now());
+        if let Some(dest) = enhanced.first() {
+            self.start_enhanced(dest, config);
+        }
         self.sync_captures();
         let video = self.inner.video.lock().clone();
-        let names: Vec<&str> = destinations.iter().map(|d| d.name.as_str()).collect();
+        let names: Vec<&str> = destinations.iter().chain(&enhanced).map(|d| d.name.as_str()).collect();
         log::info!(
             "Emisión iniciada: {} · {}×{}@{} · {} {} kbps · audio {} kbps",
             names.join(", "), video.width, video.height, video.fps,
@@ -1358,6 +1448,15 @@ impl Engine {
         if !dest.is_configured() {
             bail!("{}", crate::trf!("{}: falta el servidor o la clave", "{}: missing server or stream key", dest.name));
         }
+        if dest.uses_enhanced(config) {
+            self.start_enhanced(&dest.for_stream(), config);
+            return Ok(());
+        }
+        self.add_regular_destination(dest, config)
+    }
+
+    /// Como [`Self::add_destination`], sin Enhanced Broadcasting.
+    fn add_regular_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
         let dest = dest.for_stream();
         super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
         let canvas = config.dest_canvas(&dest);
@@ -1387,6 +1486,10 @@ impl Engine {
 
     pub fn remove_destination(&self, id: u64) {
         self.inner.twitch_dests.lock().remove(&id);
+        if self.remove_enhanced(id) {
+            self.end_idle_pipelines();
+            return;
+        }
         let mut emptied = false;
         for canvas in Canvas::ALL {
             let Some(hub) = self.hub(canvas) else { continue };
@@ -1412,8 +1515,8 @@ impl Engine {
         let now = Instant::now();
         let cutoff = now.saturating_duration_since(session.started).as_millis() as u32;
         let mut requested = false;
-        for pipeline in session.pipelines.iter().flatten() {
-            if let Some(b) = pipeline.hub.broadcaster.read().as_ref() {
+        for hub in session.pipelines.iter().flatten().map(|p| &p.hub).chain(session.enhanced.iter().map(|e| &e.hub)) {
+            if let Some(b) = hub.broadcaster.read().as_ref() {
                 requested |= b.resync(cutoff);
             }
         }
@@ -1424,6 +1527,13 @@ impl Engine {
     }
 
     pub fn stop_stream(&self) {
+        {
+            let _install = self.inner.enhanced.installing.lock();
+            self.inner.enhanced.reset();
+            if let Some(session) = self.inner.session.lock().as_mut() {
+                session.stop_enhanced();
+            }
+        }
         for canvas in Canvas::ALL {
             if let Some(hub) = self.hub(canvas)
                 && let Some(b) = hub.broadcaster.write().take()
@@ -1534,7 +1644,9 @@ impl Engine {
             frames_lagged: self.inner.frames_lagged.load(Ordering::Relaxed),
             ..Stats::default()
         };
-        if let Some(session) = self.inner.session.lock().as_ref() {
+        let session = self.inner.session.lock();
+        self.enhanced_stats(session.as_ref(), &mut stats);
+        if let Some(session) = session.as_ref() {
             for (i, slot) in session.pipelines.iter().enumerate() {
                 let Some(pipeline) = slot else { continue };
                 let canvas = if i == 0 { Canvas::Main } else { Canvas::Vertical };
@@ -1553,17 +1665,7 @@ impl Engine {
                     target: pipeline.info.video_kbps,
                 });
                 if let Some(b) = pipeline.hub.broadcaster.read().as_ref() {
-                    for status in b.statuses() {
-                        let kbps = status.kbps.load(Ordering::Relaxed);
-                        stats.total_kbps += kbps;
-                        stats.dests.push(DestStats {
-                            id: status.id,
-                            state: Some(status.state()),
-                            kbps,
-                            dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
-                            total_frames: status.total_frames.load(Ordering::Relaxed),
-                        });
-                    }
+                    add_destinations(&mut stats, b);
                 }
                 if let Some(r) = pipeline.hub.recorder.read().as_ref() {
                     stats.record_bytes = r.bytes.load(Ordering::Relaxed);
@@ -1586,6 +1688,7 @@ impl Engine {
                 }
             }
         }
+        drop(session);
         (stats.cpu_percent, stats.mem_mb) = self.inner.cpu.lock().sample();
         let renderer = self.inner.renderer.lock().clone();
         stats.gpu = self.inner.gpu.lock().sample(&renderer);

@@ -81,6 +81,40 @@ pub fn adapters() -> Vec<String> {
     hardware_adapters().into_iter().map(|(name, _)| name).collect()
 }
 
+/// Lo que Twitch Enhanced Broadcasting pregunta de cada tarjeta gráfica.
+#[derive(Clone, Debug)]
+pub struct AdapterInfo {
+    pub name: String,
+    /// PCI: 0x10de NVIDIA, 0x1002 AMD, 0x8086 Intel.
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub dedicated_memory: u64,
+    pub shared_memory: u64,
+    /// La que usa el compositor.
+    pub in_use: bool,
+}
+
+/// Las tarjetas gráficas (sin las de software), en el orden de Windows.
+pub fn adapter_infos() -> Vec<AdapterInfo> {
+    let in_use = device().map(|d| d.luid);
+    hardware_adapters()
+        .into_iter()
+        .filter_map(|(name, adapter)| {
+            // SAFETY: lectura de la descripción de un adaptador.
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            let luid = (u64::from(desc.AdapterLuid.HighPart as u32) << 32) | u64::from(desc.AdapterLuid.LowPart);
+            Some(AdapterInfo {
+                name,
+                vendor_id: desc.VendorId,
+                device_id: desc.DeviceId,
+                dedicated_memory: desc.DedicatedVideoMemory as u64,
+                shared_memory: desc.SharedSystemMemory as u64,
+                in_use: Some(luid) == in_use,
+            })
+        })
+        .collect()
+}
+
 fn hardware_adapters() -> Vec<(String, IDXGIAdapter1)> {
     // SAFETY: fábrica DXGI propia; sólo se leen descripciones.
     unsafe {

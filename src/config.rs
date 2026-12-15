@@ -237,9 +237,7 @@ impl Destination {
 
     /// Usa Enhanced Broadcasting (sólo Twitch, en el lienzo principal).
     pub fn uses_enhanced(&self, config: &Config) -> bool {
-        // En Windows aún no: esos destinos van por RTMP normal.
-        cfg!(target_os = "macos")
-            && self.platform == Platform::Twitch
+        self.platform == Platform::Twitch
             && self.enhanced
             && config.dest_canvas(self) == Canvas::Main
     }

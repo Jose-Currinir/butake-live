@@ -665,14 +665,12 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
         ),
     });
     let hint = |text: &'static str| div().text_xs().text_color(theme.muted_foreground).child(text);
-    // Enhanced Broadcasting aún no existe en Windows: no se ofrece.
-    let supported = cfg!(target_os = "macos");
-    let enhanced = supported && dest.enhanced;
+    let enhanced = dest.enhanced;
     v_flex()
         .gap_1p5()
         .pt_1()
-        .when(supported, |el| {
-            el.child(
+        .child(
+            v_flex().gap_1p5().child(
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().text_sm().child("Enhanced Broadcasting"))
@@ -683,13 +681,23 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                             .on_change(set_twitch(&main, id, TwitchOption::Enhanced)),
                     ),
             )
-            .child(hint(tr(
-                "Butake Live codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
-                 tus espectadores eligen calidad sin depender de la transcodificación de Twitch.",
-                "Butake Live encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
-                 together: your viewers pick a quality without relying on Twitch transcoding.",
-            )))
-        })
+            .child(hint(if cfg!(windows) {
+                tr(
+                    "Butake Live codifica aquí las calidades que pide Twitch (en la tarjeta gráfica) y las envía juntas: \
+                     tus espectadores eligen calidad sin depender de la transcodificación de Twitch. Twitch decide las \
+                     calidades según tu tarjeta (mejor con NVIDIA).",
+                    "Butake Live encodes the qualities Twitch asks for here (on the graphics card) and sends them \
+                     together: your viewers pick a quality without relying on Twitch transcoding. Twitch picks the \
+                     qualities from your card (best with NVIDIA).",
+                )
+            } else {
+                tr(
+                    "Butake Live codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
+                     tus espectadores eligen calidad sin depender de la transcodificación de Twitch.",
+                    "Butake Live encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
+                     together: your viewers pick a quality without relying on Twitch transcoding.",
+                )
+            })))
         .when(enhanced, |el| {
             el.child(
                 h_flex()
@@ -738,21 +746,12 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                         .on_change(set_twitch(&main, id, TwitchOption::TestMode)),
                 ),
         )
-        .child(hint(if supported {
-            tr(
-                "Twitch recibe la emisión pero no la publica ni avisa a tus seguidores (bandwidthtest). \
-                 Sirve para probar la conexión y Enhanced Broadcasting.",
-                "Twitch receives the stream but doesn't publish it or notify your followers (bandwidthtest). \
-                 Useful for testing the connection and Enhanced Broadcasting.",
-            )
-        } else {
-            tr(
-                "Twitch recibe la emisión pero no la publica ni avisa a tus seguidores (bandwidthtest). \
-                 Sirve para probar la conexión.",
-                "Twitch receives the stream but doesn't publish it or notify your followers (bandwidthtest). \
-                 Useful for testing the connection.",
-            )
-        }))
+        .child(hint(tr(
+            "Twitch recibe la emisión pero no la publica ni avisa a tus seguidores (bandwidthtest). \
+             Sirve para probar la conexión y Enhanced Broadcasting.",
+            "Twitch receives the stream but doesn't publish it or notify your followers (bandwidthtest). \
+             Useful for testing the connection and Enhanced Broadcasting.",
+        )))
         .when(dest.bandwidth_test, |el| {
             el.child(
                 h_flex().child(

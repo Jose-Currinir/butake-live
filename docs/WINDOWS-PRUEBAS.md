@@ -97,6 +97,14 @@ En PowerShell, en la carpeta de instalación (`%LOCALAPPDATA%\Programs\Butake Li
 8. Ajustes → Salida → codificador «Media Foundation HEVC» y emite a YouTube. **Esperado**: YouTube recibe la emisión (en «Estadísticas para nerds», códec `hev1`/`hvc1`).
 9. Durante una emisión de 30 fps, cambia el lienzo a 60 fps sin emitir y vuelve a emitir. **Esperado**: las pantallas y la cámara dan 60 fps de verdad (los fps del panel de rendimiento).
 
+## 7b. Twitch Enhanced Broadcasting
+
+1. Ajustes → Emisión → destino de Twitch: activa «Enhanced Broadcasting» y «Modo prueba». Emite 3 minutos. **Esperado**: el ajuste dice «Activo» con las calidades (por ejemplo «1080p60 · 720p60 · 480p30»); en el panel de GPU sale un codificador «Twitch 1280×720…» por calidad. Si dice «No disponible (…)», apunta el motivo: Twitch emite igual de forma normal.
+2. En el panel de Twitch (Inspector de emisión, `inspector.twitch.tv`), mira la emisión de prueba. **Esperado**: varias pistas de vídeo, sin errores de keyframes.
+3. Busca en el registro «Twitch Enhanced Broadcasting:» y «Codificador H.264: …» (uno por calidad) y adjúntalo.
+4. Con el lienzo vertical activado, activa «Dual Format» y repite. **Esperado**: Twitch recibe también el vertical.
+5. Durante la emisión, desconecta la red 1 minuto y vuelve a conectarla. **Esperado**: Twitch vuelve solo (en el registro, «se vuelve a pedir la configuración a Twitch»).
+
 ## 8. Ratón, rendimiento y sistema
 
 1. Ajustes → General → Botones del ratón: asigna el botón «atrás» del ratón a una escena. **Esperado**: funciona con la app en segundo plano y ese botón deja de ir «atrás» en el navegador mientras está asignado.
@@ -118,4 +126,4 @@ En PowerShell, en la carpeta de instalación (`%LOCALAPPDATA%\Programs\Butake Li
 
 ## Qué no probar (aún no existe en Windows)
 
-Quitar el fondo de la cámara, Twitch Enhanced Broadcasting y ocultar las notificaciones en la captura (no se ofrecen en Windows). Ver «Qué no hace todavía» en [WINDOWS.md](WINDOWS.md).
+Quitar el fondo de la cámara y ocultar las notificaciones en la captura (no se ofrecen en Windows). Ver «Qué no hace todavía» en [WINDOWS.md](WINDOWS.md).

@@ -195,14 +195,14 @@ pub struct Renderer {
     ps_y: ID3D11PixelShader,
     ps_uv: ID3D11PixelShader,
     /// Planos NV12 (destino y lectura) del último tamaño convertido.
-    nv12: Option<Nv12Planes>,
+    /// Planos NV12 por tamaño (el del lienzo y, con Twitch Enhanced, los de
+    /// cada calidad).
+    nv12: std::collections::HashMap<(u32, u32), Nv12Planes>,
     /// Lecturas sin esperas, por clave (ver `read_async` y `nv12_async`).
     readbacks: std::collections::HashMap<u32, Readback>,
 }
 
 struct Nv12Planes {
-    width: u32,
-    height: u32,
     y: (ID3D11Texture2D, ID3D11Texture2D),
     uv: (ID3D11Texture2D, ID3D11Texture2D),
     /// Vistas para dibujar en cada plano (creadas una vez).
@@ -478,7 +478,7 @@ impl Renderer {
                     staging: None,
                     ps_y: ps_y.ok_or_else(missing)?,
                     ps_uv: ps_uv.ok_or_else(missing)?,
-                    nv12: None,
+                    nv12: std::collections::HashMap::new(),
                     readbacks: std::collections::HashMap::new(),
                 })
             }
@@ -594,9 +594,9 @@ impl Renderer {
     /// `out`: el plano Y (`width * height` bytes) y luego el UV entrelazado
     /// (`width * height / 2`). Ancho y alto tienen que ser pares.
     pub fn to_nv12(&mut self, image: &PixelBuffer, out: &mut Vec<u8>) -> bool {
-        let Some((w, h)) = self.convert_nv12(image) else { return false };
+        let Some((w, h)) = self.convert_nv12(image, (image.width(), image.height())) else { return false };
         let Some(device) = d3d::device() else { return false };
-        let Some(planes) = &self.nv12 else { return false };
+        let Some(planes) = self.nv12.get(&(w, h)) else { return false };
         out.resize(w as usize * h as usize * 3 / 2, 0);
         // SAFETY: cada plano se lee entre Map y Unmap, fila a fila con su
         // `RowPitch`, dentro de `out` (tamaño puesto arriba).
@@ -631,11 +631,20 @@ impl Renderer {
     }
 
     /// Como `to_nv12`, sin esperar a la GPU (ver `read_async`).
-    pub fn nv12_async(&mut self, key: u32, image: &PixelBuffer, tag: u64, cycle: u64, out: &mut Vec<u8>) -> Option<u64> {
-        let (w, h) = self.convert_nv12(image)?;
+    /// `size`: tamaño del NV12; si no es el de la imagen, se escala.
+    pub fn nv12_async(
+        &mut self,
+        key: u32,
+        image: &PixelBuffer,
+        size: (u32, u32),
+        tag: u64,
+        cycle: u64,
+        out: &mut Vec<u8>,
+    ) -> Option<u64> {
+        let (w, h) = self.convert_nv12(image, size)?;
         let layout = vec![(w, h, DXGI_FORMAT_R8_UNORM, w as usize), (w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM, w as usize)];
         let (y, uv) = {
-            let planes = self.nv12.as_ref()?;
+            let planes = self.nv12.get(&(w, h))?;
             (planes.y.0.clone(), planes.uv.0.clone())
         };
         let ring = self.ring(key, layout)?;
@@ -660,16 +669,23 @@ impl Renderer {
         self.readbacks.get_mut(&key)
     }
 
-    /// Convierte `image` a NV12 en los planos de `self.nv12` (en la GPU, sin
-    /// leerlo). Devuelve el tamaño (par) convertido.
-    fn convert_nv12(&mut self, image: &PixelBuffer) -> Option<(u32, u32)> {
+    /// Suelta los planos NV12 (al dejar de codificar).
+    pub fn drop_nv12(&mut self) {
+        self.nv12.clear();
+    }
+
+    /// Convierte `image` a NV12 de `size` en sus planos (en la GPU, sin
+    /// leerlo), escalando si hace falta. Devuelve el tamaño (par) convertido.
+    fn convert_nv12(&mut self, image: &PixelBuffer, size: (u32, u32)) -> Option<(u32, u32)> {
         let device = d3d::device()?;
         let _context = device.lock();
-        let (w, h) = (image.width() & !1, image.height() & !1);
-        if w == 0 || h == 0 {
+        let (w, h) = (size.0 & !1, size.1 & !1);
+        if w == 0 || h == 0 || image.width() < 2 || image.height() < 2 {
             return None;
         }
-        if self.nv12.as_ref().is_none_or(|p| (p.width, p.height) != (w, h)) {
+        // Mismo tamaño: se descarta la columna o fila impar. Otro: se escala la imagen entera.
+        let native = (w, h) == (image.width() & !1, image.height() & !1);
+        if !self.nv12.contains_key(&(w, h)) {
             let planes = plane(w, h, DXGI_FORMAT_R8_UNORM).and_then(|y| Ok((y, plane(w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM)?)));
             match planes {
                 Ok((y, uv)) => {
@@ -679,15 +695,15 @@ impl Renderer {
                         unsafe { device.device.CreateRenderTargetView(texture, None, Some(&mut view)) }.ok().and(view)
                     };
                     let (Some(vy), Some(vuv)) = (view(&y.0), view(&uv.0)) else { return None };
-                    self.nv12 = Some(Nv12Planes { width: w, height: h, y, uv, views: [vy, vuv] });
+                    self.nv12.insert((w, h), Nv12Planes { y, uv, views: [vy, vuv] });
                 }
                 Err(_) => return None,
             }
         }
-        let Some(planes) = &self.nv12 else { return None };
+        let planes = self.nv12.get(&(w, h))?;
         let constants = Constants {
             dst: [-1.0, 1.0, 1.0, -1.0],
-            uv: [0.0, 0.0, w as f32 / image.width() as f32, h as f32 / image.height() as f32],
+            uv: if native { [0.0, 0.0, w as f32 / image.width() as f32, h as f32 / image.height() as f32] } else { [0.0, 0.0, 1.0, 1.0] },
             color: [0.0, 0.0, 0.0, 1.0],
             ..Default::default()
         };

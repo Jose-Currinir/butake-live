@@ -150,6 +150,9 @@ pub struct Compositor {
     /// Fuentes compuestas en este fotograma (una o dos escenas).
     seen: Vec<u64>,
     now_ms: u64,
+    /// Lecturas NV12 propias de las calidades de Twitch Enhanced: con alerta,
+    /// tamaño y divisor de fps (cada una con su anillo y su cuenta de ciclos).
+    encoder_reads: Vec<(bool, (u32, u32), u32)>,
 }
 
 impl Compositor {
@@ -168,6 +171,7 @@ impl Compositor {
                 canvas: (1920.0, 1080.0),
                 native_sizes: HashMap::new(),
                 chat_rect: None,
+                encoder_reads: Vec::new(),
                 seen: Vec::new(),
                 now_ms: 0,
             }),
@@ -437,15 +441,48 @@ impl Compositor {
     /// `image` en NV12 (BT.709, rango limitado) para el codificador, sin
     /// esperar a la GPU: deja en `out` el de uno o dos ciclos antes y devuelve
     /// su `pts`. `alert`: la versión con la alerta de Twitch.
-    pub fn nv12(&mut self, image: &PixelBuffer, alert: bool, pts: u64, cycle: u64, out: &mut Vec<u8>) -> Option<u64> {
-        let key = if alert { READ_ALERT } else { READ_PROGRAM };
-        self.renderer.nv12_async(key, image, pts, cycle, out)
+    /// `size`: el del codificador (las calidades de Twitch Enhanced se
+    /// escalan en la GPU al convertir); `divisor`: se convierte uno de cada
+    /// tantos ticks del lienzo, y `cycle` cuenta esas conversiones de una en una.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nv12(
+        &mut self,
+        image: &PixelBuffer,
+        alert: bool,
+        size: (u32, u32),
+        divisor: u32,
+        pts: u64,
+        cycle: u64,
+        out: &mut Vec<u8>,
+    ) -> Option<u64> {
+        let native = (size.0 & !1, size.1 & !1) == (image.width() & !1, image.height() & !1);
+        let key = match (native && divisor <= 1, alert) {
+            (true, false) => READ_PROGRAM,
+            (true, true) => READ_ALERT,
+            (false, _) => {
+                let stream = (alert, size, divisor);
+                let index = match self.encoder_reads.iter().position(|s| *s == stream) {
+                    Some(index) => index,
+                    None => {
+                        self.encoder_reads.push(stream);
+                        self.encoder_reads.len() - 1
+                    }
+                };
+                16 + index as u32
+            }
+        };
+        self.renderer.nv12_async(key, image, size, pts, cycle, out)
     }
 
-    /// Sin codificar: suelta las texturas de lectura del codificador.
+    /// Sin codificar: suelta las texturas de lectura y conversión del codificador.
     pub fn stop_encoding(&mut self) {
         self.renderer.drop_readback(READ_PROGRAM);
         self.renderer.drop_readback(READ_ALERT);
+        for index in 0..self.encoder_reads.len() {
+            self.renderer.drop_readback(16 + index as u32);
+        }
+        self.encoder_reads.clear();
+        self.renderer.drop_nv12();
     }
 
     /// Escala `program` al tamaño del preview y lo lee a la memoria sin
