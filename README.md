@@ -5,7 +5,7 @@
 <h1 align="center">Butake Live</h1>
 
 <p align="center">
-  <b>Emite en todas partes a la vez. Nativo, en Rust, para macOS y (en camino) Windows.</b><br>
+  <b>Emite en todas partes a la vez. Nativo, en Rust, para macOS y Windows.</b><br>
   Fork de <a href="https://github.com/midudev/midulive">Midulive</a>, de midudev.
 </p>
 
@@ -21,17 +21,22 @@ El objetivo del fork es **llevarlo a Windows** sin perder lo que funciona en mac
 
 | | macOS | Windows |
 | --- | --- | --- |
-| Compila | ✅ | ✅ (comprobado de forma cruzada; falta probarlo en un Windows real) |
+| Compila, pruebas y CI | ✅ | ✅ compila; el CI de Windows (pruebas, arranque, instalador) está listo pero aún no se ha ejecutado |
 | Interfaz, escenas y ajustes | ✅ | ✅ |
-| Cuentas de Twitch/YouTube y chat | ✅ | ✅ (por probar en Windows) |
-| Micrófono, audio del sistema y vúmetros | ✅ | ✅ (WASAPI; por probar en Windows) |
-| Codificador de audio | ✅ (AudioToolbox) | ✅ (Media Foundation; por probar) |
-| Captura de pantalla, ventana y cámara | ✅ | ✅ (Graphics.Capture y Media Foundation; por probar, aún no se ve sin compositor) |
-| Compositor y preview | ✅ (Metal) | 🟡 (Direct3D 11: pantallas, ventanas, cámaras y colores; por probar) |
-| Codificador de vídeo | ✅ (VideoToolbox) | ✅ (Media Foundation H.264, GPU o software; por probar) |
-| Emitir y grabar | ✅ | ✅ (RTMP multidestino y MP4; por probar) |
+| Cuentas de Twitch/YouTube y chat | ✅ | ✅ |
+| Micrófono, audio del sistema y vúmetros | ✅ | ✅ (WASAPI) |
+| Pantallas, ventanas y cámaras | ✅ | ✅ (Graphics.Capture y Media Foundation) |
+| Imágenes, textos, cuenta atrás, chat y alertas en pantalla | ✅ | ✅ (WIC, Direct2D y DirectWrite) |
+| Vídeos locales | ✅ | ✅ (Media Foundation) |
+| Compositor, transiciones y preview | ✅ (Metal) | ✅ (Direct3D 11) |
+| Codificadores | ✅ (VideoToolbox, AudioToolbox) | ✅ (Media Foundation H.264 y AAC; GPU o software) |
+| Emitir, grabar y bitrate dinámico | ✅ | ✅ |
+| Instalador y actualizaciones | ✅ | ✅ (Inno Setup, sin firma Authenticode) |
+| Páginas web como fuente | ✅ | ❌ (WebView2, pendiente) |
+| Quitar el fondo | ✅ (Vision) | ❌ |
+| Twitch Enhanced Broadcasting, HEVC | ✅ | ❌ (va por RTMP normal y H.264) |
 
-En Windows ya se puede emitir y grabar, pero todavía no se ha probado en un equipo real; faltan algunas fuentes (imágenes, textos, vídeos, páginas web) y Twitch Enhanced Broadcasting. El plan, paso a paso, está en [docs/WINDOWS.md](docs/WINDOWS.md).
+**Windows todavía no se ha probado en un equipo real**: solo compila y pasa las comprobaciones automáticas. La guía de prueba está en [docs/WINDOWS-PRUEBAS.md](docs/WINDOWS-PRUEBAS.md) y los detalles en [docs/WINDOWS.md](docs/WINDOWS.md).
 
 ## Compilar
 
@@ -45,7 +50,7 @@ Requiere macOS 14 o posterior con Apple Silicon. Más detalles en [docs/DEVELOPM
 
 ### Windows
 
-Requisitos: [Rust](https://rustup.rs) con la toolchain `x86_64-pc-windows-msvc` y Visual Studio 2022 Build Tools con «Desarrollo para el escritorio con C++» (MSVC y Windows SDK).
+Requisitos: [Rust](https://rustup.rs) con la toolchain `x86_64-pc-windows-msvc`, Visual Studio 2022 Build Tools con «Desarrollo para el escritorio con C++» (MSVC y Windows SDK) y NASM. Para el instalador, Inno Setup 6 y `scripts\package-windows.ps1`.
 
 ```powershell
 cargo run --release
@@ -63,7 +68,7 @@ BUTAKE_LIVE_YOUTUBE_CLIENT_ID=...
 BUTAKE_LIVE_YOUTUBE_CLIENT_SECRET=...
 ```
 
-Para las actualizaciones automáticas (solo macOS por ahora) hay que fijar al compilar `BUTAKE_LIVE_REPO` (`owner/repo` de GitHub donde publicas las versiones) y `BUTAKE_LIVE_TEAM_ID` (equipo de Apple que las firma). Sin esos dos datos la app no busca actualizaciones, así que nunca instala versiones de otro proyecto.
+Para las actualizaciones automáticas hay que fijar al compilar `BUTAKE_LIVE_REPO` (`owner/repo` de GitHub donde publicas las versiones); en macOS, además, `BUTAKE_LIVE_TEAM_ID` (equipo de Apple que las firma). Sin ellos la app no busca actualizaciones, así que nunca instala versiones de otro proyecto.
 
 ## Cambios respecto a Midulive
 
@@ -74,7 +79,7 @@ Fork de Midulive 0.4.0 (commit `577a8e7`, 14-12-2026), modificado desde el 15-12
 - El actualizador queda desactivado si no se configura (antes apuntaba a las versiones y al certificado de midudev).
 - `crates/platform` es ahora la frontera entre sistemas: mismos módulos en macOS y Windows.
 - El motor separa lo común (RTMP, FLV, MP4, mezcla de audio, Enhanced Broadcasting, estadísticas) de lo propio de cada sistema.
-- En Windows: micrófono y audio del sistema con WASAPI y AAC con Media Foundation; pantallas y ventanas con Windows.Graphics.Capture y cámaras con Media Foundation, sobre un dispositivo Direct3D 11 compartido; compositor Direct3D 11 con preview; codificador H.264 de Media Foundation y emisión y grabación con los módulos comunes; atajos con Ctrl, registros en `%LOCALAPPDATA%\ButakeLive\Logs`, icono y datos de versión en el `.exe`, sin ventana de consola en release.
+- En Windows: micrófono y audio del sistema con WASAPI y AAC con Media Foundation; pantallas y ventanas con Windows.Graphics.Capture, y cámaras y vídeos con Media Foundation, sobre un dispositivo Direct3D 11 compartido; imágenes, textos, chat y alertas con WIC, Direct2D y DirectWrite; compositor Direct3D 11 con sombras, transiciones y preview; codificador H.264 de Media Foundation que se recrea si falla; emisión, grabación y bitrate dinámico con los módulos comunes; botones extra del ratón, uso de GPU y nombres de monitor; instalador de Inno Setup con actualizaciones; atajos con Ctrl, registros en `%LOCALAPPDATA%\ButakeLive\Logs`, icono y versión en el `.exe`, sin ventana de consola en release.
 
 ## Licencia
 

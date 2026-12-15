@@ -1,0 +1,85 @@
+# Probar Butake Live en Windows
+
+Guía para la primera prueba en un Windows real. Ve en orden: cada bloque usa lo que probó el anterior. Apunta lo que falle con su número (por ejemplo «4.3 la cámara sale negra») y adjunta el registro.
+
+**El registro** está en `%LOCALAPPDATA%\ButakeLive\Logs\butake-live.log`. Pega esa ruta en la barra del Explorador para abrir la carpeta. Si algo falla, el registro casi siempre dice por qué.
+
+## 0. Conseguir la app
+
+Elige una opción:
+
+- **Instalador del CI** (lo más fácil): en GitHub, pestaña *Actions* → flujo *Windows* → la última ejecución en verde → artefacto `butake-live-windows`. Dentro está `ButakeLive-X.Y.Z-windows-x64-setup.exe`.
+- **Compilarla tú**: sigue «Compilar en Windows» en [WINDOWS.md](WINDOWS.md) y luego `scripts\package-windows.ps1`.
+
+Para iniciar sesión con Twitch y YouTube, la compilación necesita las credenciales de `.env.local` (ver el README). Un instalador del CI sin ellas abre igual, pero no puede iniciar sesión.
+
+## 1. Instalar y abrir
+
+1. Ejecuta el instalador. SmartScreen avisará porque no va firmado: «Más información» → «Ejecutar de todas formas». **Esperado**: no pide permisos de administrador y está en español.
+2. Abre Butake Live desde el menú Inicio. **Esperado**: ventana con el icono naranja, sin ventana de consola.
+3. Menú → Acerca de. **Esperado**: «Based on Midulive by midudev» con el enlace.
+4. Cierra y vuelve a abrir. **Esperado**: conserva el tamaño de la ventana y los ajustes.
+
+## 2. Audio
+
+1. Ajustes → Audio: elige tu micrófono y activa «Audio del sistema». Habla. **Esperado**: el vúmetro del micrófono se mueve.
+2. Pon un vídeo de YouTube en el navegador. **Esperado**: se mueve el vúmetro de «Audio del sistema».
+3. Silencia y cambia el volumen de cada uno. **Esperado**: el vúmetro responde.
+4. Desenchufa y vuelve a enchufar un micrófono USB (si tienes uno). **Esperado**: en unos segundos vuelve a captar.
+5. Cambia el dispositivo predeterminado en Configuración de Windows → Sonido, sin emitir. **Esperado**: la app lo sigue.
+
+## 3. Pantallas, ventanas y escenas
+
+1. Añade una fuente «Captura de pantalla». **Esperado**: el preview muestra tu pantalla, con el nombre real del monitor en la lista (por ejemplo «DELL U2723QE», no «DISPLAY1»).
+2. Mueve y redimensiona la fuente en el preview. Arrastra un borde para recortarla (en las esquinas, con Alt). **Esperado**: sigue al ratón sin tirones.
+3. Añade una «Captura de ventana» de, por ejemplo, el Bloc de notas. Escribe en él. **Esperado**: se ve al momento. Cierra el Bloc de notas y vuelve a abrirlo: **esperado** que la fuente se recupere sola en unos segundos.
+4. Crea una segunda escena y cambia entre ellas con la transición (el botón «Transición al cambiar de escena», junto a las escenas) en «Fundido» y luego en «Fundido a negro». **Esperado**: el cambio se ve suave en el preview.
+5. Si tienes dos monitores, prueba los dos.
+
+## 4. Cámara, imagen, vídeo y textos
+
+1. Añade tu cámara. **Esperado**: imagen en movimiento y con los colores bien (ni azulada ni al revés).
+2. Dale forma de círculo y borde. **Esperado**: se ve recortada y con borde.
+3. Añade una imagen PNG con transparencia. **Esperado**: los bordes transparentes no salen negros.
+4. Añade un vídeo `.mp4` con sonido. **Esperado**: se reproduce en bucle, suena (vúmetro), y al silenciarlo deja de sonar. Desactiva el bucle: **esperado** que se quede en el último fotograma.
+5. Añade un texto con un emoji (🔥). **Esperado**: el emoji sale en color.
+6. Añade una cuenta atrás de 1 minuto. **Esperado**: los números no «bailan» al cambiar.
+7. Activa la sombra en alguna fuente. **Esperado**: sombra suave debajo.
+
+## 5. Chat y alertas (con la cuenta de Twitch)
+
+1. Inicia sesión con Twitch y abre el panel de chat. Escribe en tu chat desde el navegador. **Esperado**: los mensajes llegan, con emotes.
+2. Añade la fuente «Chat». **Esperado**: los mensajes aparecen en pantalla y se apilan.
+3. Elige un mensaje en el panel para destacarlo. **Esperado**: entra con una animación, con el nombre en su color.
+4. Añade «Alertas de Twitch» y pulsa «Probar alerta». **Esperado**: la alerta se ve en el preview.
+
+## 6. Grabar
+
+1. Ajustes → Grabación: elige una carpeta. Pulsa «Grabar» durante 30 segundos con pantalla, cámara y micrófono.
+2. Abre el MP4 con la app Fotos o VLC. **Esperado**: imagen fluida, audio sincronizado con la imagen (aplaude delante de la cámara), duración correcta.
+3. Busca en el registro la línea «Codificador H.264: …» y apunta qué codificador usó (NVIDIA, AMD, Intel o el de Microsoft por software).
+
+## 7. Emitir
+
+1. Añade un destino de prueba: lo más sencillo es Twitch con el modo de prueba de banda (`?bandwidthtest=true` al final de la clave) o un destino «No listado» de YouTube.
+2. Emite 5 minutos. **Esperado**: el panel de estadísticas muestra bitrate estable y sin fotogramas perdidos; la emisión se ve en la web de la plataforma.
+3. Durante la emisión, cambia de escena varias veces. **Esperado**: sin cortes ni pantallazo negro.
+4. Prueba la alerta de Twitch con «Probar alerta» mientras emites. **Esperado**: sale solo en el preview (las pruebas no van a la emisión).
+5. Si puedes, limita la red (por ejemplo, descargando algo grande a la vez). **Esperado**: el registro dice «Bitrate dinámico: X → Y kbps» y la emisión no se corta.
+6. Emite a dos destinos a la vez (por ejemplo Twitch y YouTube). **Esperado**: los dos funcionan.
+7. Si tienes lienzo vertical, emite el vertical a un destino. **Esperado**: sale el vertical.
+
+## 8. Ratón, rendimiento y sistema
+
+1. Ajustes → General → Botones del ratón: asigna el botón «atrás» del ratón a una escena. **Esperado**: funciona con la app en segundo plano y ese botón deja de ir «atrás» en el navegador mientras está asignado.
+2. Abre el panel de rendimiento. **Esperado**: muestra el uso de GPU (parecido al del Administrador de tareas), CPU, núcleos y la versión de Windows («Windows 11 Pro 24H2 (26100.xxxx)» o similar).
+3. Con 1080p a 60 fps emitiendo, mira el Administrador de tareas. Apunta CPU y GPU de Butake Live.
+
+## 9. Desinstalar
+
+1. Configuración → Aplicaciones → Butake Live → Desinstalar. **Esperado**: se borra sin errores.
+2. Vuelve a instalar. **Esperado**: conserva tu configuración y tus escenas.
+
+## Qué no probar (aún no existe en Windows)
+
+Páginas web como fuente, quitar el fondo de la cámara, Twitch Enhanced Broadcasting y HEVC. Ver «Qué no hace todavía» en [WINDOWS.md](WINDOWS.md).

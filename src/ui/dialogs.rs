@@ -1202,7 +1202,8 @@ impl SourceEditor {
                 app,
             ),
         ];
-        if kind.supports_background_removal() {
+        // Quitar el fondo usa Vision (macOS); en Windows aún no existe.
+        if kind.supports_background_removal() && cfg!(target_os = "macos") {
             rows.push(row(
                 tr("Fondo", "Background"),
                 v_flex()

@@ -3303,7 +3303,7 @@ impl Dock {
                         weak.update(cx, |m, cx| dialogs::add_source(m, kind, window, cx)).ok();
                     })
                 };
-                menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
+                let menu = menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
                     .item(item(tr("Captura de ventana", "Window capture"), AppIcon::Window.icon(), dialogs::NewSource::Window))
                     .item(item(tr("Cámara", "Camera"), AppIcon::Camera.icon(), dialogs::NewSource::Camera))
                     .separator()
@@ -3314,8 +3314,12 @@ impl Dock {
                     .item(item(tr("Cuenta atrás", "Countdown"), AppIcon::Timer.icon(), dialogs::NewSource::Countdown))
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
-                    .item(item(tr("Alertas de Twitch", "Twitch alerts"), super::twitch_glyph(), dialogs::NewSource::TwitchAlerts))
-                    .item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
+                    .item(item(tr("Alertas de Twitch", "Twitch alerts"), super::twitch_glyph(), dialogs::NewSource::TwitchAlerts));
+                // Las páginas web (WebView2) aún no existen en Windows: no se ofrecen.
+                if cfg!(windows) {
+                    return menu;
+                }
+                menu.item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
             },
         );
         let actions = h_flex()
@@ -3649,10 +3653,11 @@ impl Dock {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(tr(
-                        "Todo lo que suena en el Mac (excepto Butake Live)",
-                        "Everything playing on the Mac (except Butake Live)",
-                    ))
+                    .child(if cfg!(windows) {
+                        tr("Todo lo que suena en el equipo", "Everything playing on the computer")
+                    } else {
+                        tr("Todo lo que suena en el Mac (excepto Butake Live)", "Everything playing on the Mac (except Butake Live)")
+                    })
                     .into_any_element(),
                 audio.system_enabled,
                 audio.system_muted,

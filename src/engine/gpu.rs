@@ -157,15 +157,29 @@ pub fn diagnose(
         out.push(Finding {
             level: Level::Bad,
             title: tr("La composición no tiene GPU", "Compositing has no GPU").into(),
-            why: tr(
-                "No se pudo crear el dispositivo Metal del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.",
-                "Could not create the compositor's Metal device: the scene is not composited and the preview, stream and recording get no picture.",
-            )
+            why: if cfg!(windows) {
+                tr(
+                    "No se pudo crear el dispositivo Direct3D 11 del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.",
+                    "Could not create the compositor's Direct3D 11 device: the scene is not composited and the preview, stream and recording get no picture.",
+                )
+            } else {
+                tr(
+                    "No se pudo crear el dispositivo Metal del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.",
+                    "Could not create the compositor's Metal device: the scene is not composited and the preview, stream and recording get no picture.",
+                )
+            }
             .into(),
-            fix: tr(
-                "Reinicia Butake Live y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).",
-                "Restart Butake Live and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal).",
-            )
+            fix: if cfg!(windows) {
+                tr(
+                    "Reinicia Butake Live y, si sigue igual, actualiza el controlador de la tarjeta gráfica. En una máquina virtual, activa la aceleración 3D.",
+                    "Restart Butake Live and, if it persists, update the graphics driver. In a virtual machine, turn on 3D acceleration.",
+                )
+            } else {
+                tr(
+                    "Reinicia Butake Live y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).",
+                    "Restart Butake Live and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal).",
+                )
+            }
             .into(),
             action: None,
         });

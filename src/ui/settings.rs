@@ -110,6 +110,7 @@ fn section_lead(ix: usize) -> &'static str {
         0 => tr("Adónde va el directo y con qué clave.", "Where your stream goes, and with which key."),
         1 => tr("Cómo se codifican el vídeo y el audio de la emisión.", "How the stream's video and audio are encoded."),
         2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
+        3 if cfg!(windows) => tr("Micrófono y sonido del equipo.", "Microphone and computer sound."),
         3 => tr("Micrófono y sonido del Mac.", "Microphone and Mac sound."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
         _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
@@ -772,10 +773,17 @@ impl SettingsView {
                     cx,
                 )
                 .child(footnote(
-                    tr(
-                        "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
-                        "Keys are stored only on this Mac (file with 600 permissions).",
-                    ),
+                    if cfg!(windows) {
+                        tr(
+                            "Las claves se guardan sólo en este equipo, en tu carpeta de usuario.",
+                            "Keys are stored only on this computer, in your user folder.",
+                        )
+                    } else {
+                        tr(
+                            "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
+                            "Keys are stored only on this Mac (file with 600 permissions).",
+                        )
+                    },
                     cx,
                 )),
             )
@@ -1250,13 +1258,20 @@ impl SettingsView {
                 cx,
             ))
             .child(group(
-                tr("Sonido del Mac", "Mac sound"),
+                if cfg!(windows) { tr("Sonido del equipo", "Computer sound") } else { tr("Sonido del Mac", "Mac sound") },
                 [row(
                     tr("Audio del sistema", "System audio"),
-                    Some(tr(
-                        "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Butake Live se excluye.",
-                        "Captures what plays on the Mac (needs the screen recording permission). Butake Live's own audio is left out.",
-                    )),
+                    Some(if cfg!(windows) {
+                        tr(
+                            "Captura lo que suena en la salida de audio predeterminada de Windows.",
+                            "Captures what plays on Windows' default audio output.",
+                        )
+                    } else {
+                        tr(
+                            "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Butake Live se excluye.",
+                            "Captures what plays on the Mac (needs the screen recording permission). Butake Live's own audio is left out.",
+                        )
+                    }),
                     Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.audio.system_enabled = *on;
                         m.audio_changed(cx);
