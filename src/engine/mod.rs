@@ -50,6 +50,9 @@ pub mod compositor;
 #[path = "windows/alerts.rs"]
 mod alerts;
 #[cfg(windows)]
+#[path = "windows/media.rs"]
+pub mod media;
+#[cfg(windows)]
 #[path = "windows/cards.rs"]
 mod cards;
 #[cfg(windows)]

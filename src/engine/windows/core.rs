@@ -27,6 +27,7 @@ use super::compositor::{Compositor, FULL_UV, Overlays, PreviewImage};
 use super::overlay::ease;
 use platform::render::{Fill, Quad};
 use super::devices::{AudioSession, VideoSession};
+use super::media::VideoControl;
 use super::stats::{FrameHealth, Levels, Stats};
 use super::sys::PixelBuffer;
 use platform::capture::AudioSource;
@@ -349,18 +350,26 @@ struct CaptureEntry {
     session: Arc<Mutex<Option<VideoSession>>>,
     opening: Arc<std::sync::atomic::AtomicBool>,
     last_attempt: Instant,
+    /// Sólo en vídeos: silencio y bucle, que se ajustan sin reiniciar.
+    video: Option<Arc<VideoControl>>,
 }
 
 /// Entre dos intentos de reabrir una captura que falló.
 const CAPTURE_RETRY: Duration = Duration::from_secs(3);
 
 impl CaptureEntry {
-    fn open(key: CaptureKey, fps: u32) -> Self {
+    fn open(key: CaptureKey, fps: u32, mixer: &Mixer) -> Self {
+        let video = matches!(key, CaptureKey::Video(_)).then(|| {
+            let control = Arc::new(VideoControl::default());
+            mixer.add_input(&control.audio);
+            control
+        });
         let entry = Self {
             slot: Arc::new(FrameSlot::default()),
             session: Arc::new(Mutex::new(None)),
             opening: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_attempt: Instant::now(),
+            video,
         };
         entry.start(key, fps);
         entry
@@ -371,8 +380,9 @@ impl CaptureEntry {
             return;
         }
         let (slot, session, opening) = (self.slot.clone(), self.session.clone(), self.opening.clone());
+        let control = self.video.clone();
         platform::process::spawn_detached("butake-live-open-capture", move || {
-            let opened = VideoSession::start(&key, slot, fps);
+            let opened = VideoSession::start(&key, slot, fps, control);
             // Si la fuente se quitó mientras tanto, nadie más tiene `session` y
             // la captura se cierra al salir de aquí.
             let previous = std::mem::replace(&mut *session.lock(), opened);
@@ -527,7 +537,25 @@ impl Engine {
             platform::process::spawn_detached("butake-live-close-capture", move || drop(removed));
         }
         for key in needed {
-            captures.entry(key.clone()).or_insert_with(|| CaptureEntry::open(key, fps));
+            captures.entry(key.clone()).or_insert_with(|| CaptureEntry::open(key, fps, &self.inner.mixer));
+        }
+        // Varias fuentes pueden compartir un vídeo: suena si alguna no está
+        // silenciada y se repite si alguna lo pide.
+        let sources: Vec<&crate::config::Source> =
+            scene.sources.iter().chain(from.iter().flat_map(|s| &s.sources)).collect();
+        for (key, entry) in captures.iter() {
+            let (CaptureKey::Video(path), Some(control)) = (key, &entry.video) else { continue };
+            let (mut muted, mut looping) = (true, false);
+            for source in &sources {
+                if let SourceKind::Video { path: p, looping: l, muted: m } = &source.kind
+                    && p == path
+                {
+                    muted &= *m;
+                    looping |= *l;
+                }
+            }
+            control.audio.set_muted(muted);
+            control.looping.store(looping, Ordering::Relaxed);
         }
     }
 

@@ -107,13 +107,20 @@ pub fn set_hide_notifications(_on: bool) {}
 pub enum VideoSession {
     Screen(ScreenCapture),
     Camera(CameraCapture),
+    Video(super::media::VideoPlayer),
 }
 
 impl VideoSession {
     /// Abre la captura de `key` a `fps` como mucho. `None` si no se pudo (la
     /// fuente se queda sin imagen y se reintenta más tarde) o si en Windows
-    /// todavía no hay captura para ese tipo de fuente (vídeos y páginas).
-    pub fn start(key: &CaptureKey, slot: Arc<FrameSlot>, fps: u32) -> Option<Self> {
+    /// todavía no hay captura para ese tipo de fuente (páginas web).
+    /// `control`: el audio y el bucle de un vídeo.
+    pub fn start(
+        key: &CaptureKey,
+        slot: Arc<FrameSlot>,
+        fps: u32,
+        control: Option<Arc<super::media::VideoControl>>,
+    ) -> Option<Self> {
         let screen = |target: Target, cursor: bool| {
             let slot = slot.clone();
             ScreenCapture::start(target, cursor, fps, Box::new(move |frame| slot.publish(frame)))
@@ -132,8 +139,11 @@ impl VideoSession {
                 let slot = slot.clone();
                 CameraCapture::start(id, Box::new(move |frame| slot.publish(frame))).map(VideoSession::Camera)
             }
-            // TODO(windows): vídeos con Media Foundation y páginas con WebView2.
-            CaptureKey::Video(_) | CaptureKey::Browser(_) => return None,
+            CaptureKey::Video(path) => {
+                return Some(VideoSession::Video(super::media::VideoPlayer::start(path, slot, control.unwrap_or_default())));
+            }
+            // TODO(windows): páginas web con WebView2.
+            CaptureKey::Browser(_) => return None,
         };
         opened.map_err(|e| log::warn!("No se pudo abrir la captura {key:?}: {e}")).ok()
     }
@@ -143,6 +153,8 @@ impl VideoSession {
         match self {
             VideoSession::Screen(capture) => capture.is_closed(),
             VideoSession::Camera(capture) => capture.has_failed(),
+            // El reproductor reintenta solo.
+            VideoSession::Video(_) => false,
         }
     }
 }

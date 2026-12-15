@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    IMF2DBuffer, IMFActivate, IMFSample, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
@@ -226,7 +226,6 @@ fn open(id: &str) -> Result<Reader, String> {
 
 fn read_loop(reader: &Reader, sink: &FrameSink, stop: &AtomicBool) -> windows::core::Result<()> {
     let pool = BufferPool::new(reader.width, reader.height, Format::Bgrx);
-    let row = reader.width as usize * 4;
     // Filas al derecho cuando la imagen viene de abajo arriba (paso negativo).
     let mut flipped = Vec::new();
     while !stop.load(Ordering::Relaxed) {
@@ -238,53 +237,69 @@ fn read_loop(reader: &Reader, sink: &FrameSink, stop: &AtomicBool) -> windows::c
             return Err(windows::core::Error::empty());
         }
         let Some(sample) = sample else { continue };
-        let Some(image) = pool.get() else { continue };
-        // SAFETY: el búfer queda bloqueado mientras se lee y se desbloquea al final.
-        unsafe {
-            let buffer = sample.ConvertToContiguousBuffer()?;
-            if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>() {
-                let mut scan0 = std::ptr::null_mut();
-                let mut pitch = 0i32;
-                buffer2d.Lock2D(&mut scan0, &mut pitch)?;
-                let h = reader.height as usize;
-                if pitch >= row as i32 {
-                    let data = std::slice::from_raw_parts(scan0, pitch as usize * (h - 1) + row);
-                    image.upload(data, pitch as usize);
-                } else if pitch < 0 {
-                    flipped.resize(row * h, 0);
-                    for y in 0..h {
-                        let src = scan0.offset(y as isize * pitch as isize);
-                        std::ptr::copy_nonoverlapping(src, flipped.as_mut_ptr().add(y * row), row);
-                    }
-                    image.upload(&flipped, row);
-                }
-                let _ = buffer2d.Unlock2D();
-            } else {
-                let mut data = std::ptr::null_mut();
-                let mut len = 0u32;
-                buffer.Lock(&mut data, None, Some(&mut len))?;
-                // RGB32 sin IMF2DBuffer: según MF_MT_DEFAULT_STRIDE, de abajo arriba si es negativo.
-                let stride = reader
-                    .reader
-                    .GetCurrentMediaType(VIDEO_STREAM)
-                    .and_then(|t| t.GetUINT32(&MF_MT_DEFAULT_STRIDE))
-                    .map(|s| s as i32)
-                    .unwrap_or(row as i32);
-                let all = std::slice::from_raw_parts(data, len as usize);
-                if stride < 0 && all.len() >= row * reader.height as usize {
-                    let h = reader.height as usize;
-                    flipped.resize(row * h, 0);
-                    for y in 0..h {
-                        flipped[y * row..(y + 1) * row].copy_from_slice(&all[(h - 1 - y) * row..(h - y) * row]);
-                    }
-                    image.upload(&flipped, row);
-                } else {
-                    image.upload(all, stride.unsigned_abs().max(row as u32) as usize);
-                }
-                let _ = buffer.Unlock();
-            }
-        }
+        let stride = || {
+            // SAFETY: lectura de un atributo del tipo actual.
+            unsafe { reader.reader.GetCurrentMediaType(VIDEO_STREAM).and_then(|t| t.GetUINT32(&MF_MT_DEFAULT_STRIDE)) }
+                .ok()
+                .map(|s| s as i32)
+        };
+        let Some(image) = sample_image(&sample, (reader.width, reader.height), &pool, &mut flipped, stride)? else {
+            continue;
+        };
         sink(image);
     }
     Ok(())
+}
+
+/// Copia un fotograma RGB32 de Media Foundation a una imagen de `pool`. Si la
+/// imagen viene de abajo arriba (paso negativo), le da la vuelta en `flipped`.
+/// `stride` da `MF_MT_DEFAULT_STRIDE` cuando el búfer no es 2D.
+pub(crate) fn sample_image(
+    sample: &IMFSample,
+    (width, height): (u32, u32),
+    pool: &BufferPool,
+    flipped: &mut Vec<u8>,
+    stride: impl FnOnce() -> Option<i32>,
+) -> windows::core::Result<Option<PixelBuffer>> {
+    let Some(image) = pool.get() else { return Ok(None) };
+    let (row, h) = (width as usize * 4, height as usize);
+    // SAFETY: el búfer queda bloqueado mientras se lee y se desbloquea al final;
+    // se leen como mucho `h` filas de `|pitch|` bytes, lo que el búfer declara.
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>() {
+            let mut scan0 = std::ptr::null_mut();
+            let mut pitch = 0i32;
+            buffer2d.Lock2D(&mut scan0, &mut pitch)?;
+            if pitch >= row as i32 {
+                let data = std::slice::from_raw_parts(scan0, pitch as usize * (h - 1) + row);
+                image.upload(data, pitch as usize);
+            } else if pitch < 0 {
+                flipped.resize(row * h, 0);
+                for y in 0..h {
+                    let src = scan0.offset(y as isize * pitch as isize);
+                    std::ptr::copy_nonoverlapping(src, flipped.as_mut_ptr().add(y * row), row);
+                }
+                image.upload(flipped, row);
+            }
+            let _ = buffer2d.Unlock2D();
+        } else {
+            let mut data = std::ptr::null_mut();
+            let mut len = 0u32;
+            buffer.Lock(&mut data, None, Some(&mut len))?;
+            let stride = stride().unwrap_or(row as i32);
+            let all = std::slice::from_raw_parts(data, len as usize);
+            if stride < 0 && all.len() >= row * h {
+                flipped.resize(row * h, 0);
+                for y in 0..h {
+                    flipped[y * row..(y + 1) * row].copy_from_slice(&all[(h - 1 - y) * row..(h - y) * row]);
+                }
+                image.upload(flipped, row);
+            } else {
+                image.upload(all, stride.unsigned_abs().max(row as u32) as usize);
+            }
+            let _ = buffer.Unlock();
+        }
+    }
+    Ok(Some(image))
 }
