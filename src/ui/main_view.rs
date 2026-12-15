@@ -2194,7 +2194,7 @@ struct PreviewView {
 /// Imagen del preview de Windows como imagen de GPUI (que también es BGRA).
 #[cfg(windows)]
 fn preview_render_image(preview: &crate::engine::compositor::PreviewImage) -> Option<std::sync::Arc<RenderImage>> {
-    let buffer = image::RgbaImage::from_raw(preview.width, preview.height, preview.bgra.clone())?;
+    let buffer = image::RgbaImage::from_raw(preview.width, preview.height, preview.take_bgra())?;
     Some(std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 

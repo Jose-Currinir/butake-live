@@ -217,6 +217,16 @@ impl VideoEncoder {
         accepted
     }
 
+    /// Codifica lo pendiente y lo entrega antes de volver; después no acepta más.
+    pub fn finish(&self) {
+        self.current().finish();
+    }
+
+    /// Un búfer para el siguiente fotograma NV12 (reutilizado si hay).
+    pub fn spare_buffer(&self) -> Vec<u8> {
+        self.current().spare_buffer()
+    }
+
     /// Falló y no se pudo recrear (lo intenta cada `REBUILD_COOLDOWN`).
     pub fn has_failed(&self) -> bool {
         self.current().has_failed()

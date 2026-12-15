@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Media::MediaFoundation::{
+    MF_LOW_LATENCY, MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_YUY2,
     IMF2DBuffer2, IMFActivate, IMFSample, MF2DBuffer_LockFlags_Read, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
@@ -171,7 +172,7 @@ fn unpack(value: u64) -> (u32, u32) {
 /// Mejor formato nativo: hasta 1080p, y entre los del mayor tamaño, el de más
 /// fps (como mucho 60). Así se evita el 4K a 5 fps de muchas webcams.
 fn best_native(reader: &IMFSourceReader) -> Option<IMFMediaType> {
-    let mut best: Option<((u64, u32), IMFMediaType)> = None;
+    let mut best: Option<((u64, u32, u8), IMFMediaType)> = None;
     for index in 0..512 {
         // SAFETY: se recorren los tipos nativos hasta que no hay más.
         let Ok(media_type) = (unsafe { reader.GetNativeMediaType(VIDEO_STREAM, index) }) else { break };
@@ -182,7 +183,17 @@ fn best_native(reader: &IMFSourceReader) -> Option<IMFMediaType> {
         if w > 1920 || h > 1080 {
             continue;
         }
-        let score = ((w as u64) * (h as u64), fps.min(60));
+        // A igual tamaño y fps, el que menos cuesta convertir: NV12, YUY2 y por
+        // último MJPEG (que hay que descomprimir en la CPU).
+        // SAFETY: lectura de un atributo de un tipo válido.
+        let subtype = unsafe { media_type.GetGUID(&MF_MT_SUBTYPE) }.ok();
+        let cost = match subtype {
+            Some(s) if s == MFVideoFormat_NV12 => 3,
+            Some(s) if s == MFVideoFormat_YUY2 => 2,
+            Some(s) if s == MFVideoFormat_MJPG => 0,
+            _ => 1,
+        };
+        let score = ((w as u64) * (h as u64), fps.min(60), cost);
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
             best = Some((score, media_type));
         }
@@ -197,8 +208,10 @@ fn open(id: &str) -> Result<Reader, String> {
         unsafe {
             let source: IMFMediaSource = activate.ActivateObject()?;
             let mut attributes: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attributes, 1)?;
+            MFCreateAttributes(&mut attributes, 2)?;
             let attributes = attributes.ok_or_else(windows::core::Error::empty)?;
+            // Sin colas de más en el lector: la imagen llega con menos retraso.
+            let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
             // El procesador de vídeo convierte NV12/YUY2/MJPEG a RGB32.
             attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
             let reader = MFCreateSourceReaderFromMediaSource(&source, &attributes)?;

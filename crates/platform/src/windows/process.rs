@@ -114,3 +114,94 @@ pub fn is_alive(pid: u32) -> bool {
         ok && code == STILL_ACTIVE as u32
     }
 }
+
+/// Mientras dura, Windows no suspende el equipo ni frena el proceso por
+/// ahorro de energía (EcoQoS, núcleos de eficiencia); con `keep_display`,
+/// tampoco apaga la pantalla (una pantalla apagada deja la captura en negro).
+/// El equivalente de `NSProcessInfo.beginActivity` en macOS.
+pub struct Activity {
+    request: windows_sys::Win32::Foundation::HANDLE,
+    keep_display: bool,
+}
+
+// SAFETY: el identificador de la petición es del proceso, no de un hilo.
+unsafe impl Send for Activity {}
+
+impl Activity {
+    pub fn begin(keep_display: bool) -> Self {
+        use windows_sys::Win32::System::Power::{
+            PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestExecutionRequired, PowerRequestSystemRequired,
+            PowerSetRequest,
+        };
+        use windows_sys::Win32::System::Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT};
+        // Puede haber dos a la vez (la nueva antes de soltar la anterior).
+        if ACTIVITIES.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+            set_throttling(false);
+        }
+        let mut reason: Vec<u16> = "Butake Live: transmisión o grabación en curso".encode_utf16().chain([0]).collect();
+        let mut context = REASON_CONTEXT {
+            Version: 0, // POWER_REQUEST_CONTEXT_VERSION
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            ..Default::default()
+        };
+        context.Reason.SimpleReasonString = reason.as_mut_ptr();
+        // SAFETY: la razón vive durante la llamada (Windows la copia); el
+        // identificador se cierra en `drop`.
+        let request = unsafe { PowerCreateRequest(&context) };
+        if !request.is_null() && request != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            // SAFETY: identificador válido recién creado.
+            unsafe {
+                PowerSetRequest(request, PowerRequestSystemRequired);
+                PowerSetRequest(request, PowerRequestExecutionRequired);
+                if keep_display {
+                    PowerSetRequest(request, PowerRequestDisplayRequired);
+                }
+            }
+        }
+        Self { request, keep_display }
+    }
+
+    pub fn keeps_display(&self) -> bool {
+        self.keep_display
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        if ACTIVITIES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            set_throttling(true);
+        }
+        if !self.request.is_null() && self.request != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            // SAFETY: identificador propio; cerrarlo retira sus peticiones.
+            unsafe { CloseHandle(self.request) };
+        }
+    }
+}
+
+static ACTIVITIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `false`: el proceso va a toda velocidad aunque su ventana no se vea.
+/// `true`: Windows decide (lo normal).
+fn set_throttling(allowed: bool) {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+        SetProcessInformation,
+    };
+    let mask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    // Sin máscara de control, Windows vuelve a decidir por su cuenta.
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: if allowed { 0 } else { mask },
+        StateMask: 0,
+    };
+    // SAFETY: estructura local del tamaño que se declara.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}

@@ -4,10 +4,11 @@
 
 use super::camera::{current_size, sample_image};
 use super::cv::{BufferPool, Format, PixelBuffer};
+use super::render::{Fill, Quad, Renderer};
 use std::time::Duration;
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaType, IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MINIMUM_DISPLAY_APERTURE, MFVideoArea, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM,
@@ -18,6 +19,51 @@ use windows::core::HSTRING;
 
 /// Tamaño (ancho, alto) y si hay que girarlo 90°.
 pub type Geometry = ((f64, f64), bool);
+
+/// Cómo se muestra cada imagen decodificada: la parte visible (sin las filas
+/// de relleno del H.264, como 1088 en 1080p) y los cuartos de vuelta en
+/// sentido horario (vídeos de móvil grabados en vertical).
+#[derive(Clone, Copy, PartialEq)]
+struct Display {
+    visible: (u32, u32, u32, u32),
+    turns: u8,
+}
+
+impl Display {
+    fn of(kind: &IMFMediaType, frame: (u32, u32)) -> Self {
+        // SAFETY: lectura de atributos; el blob se copia en un búfer local de
+        // su tamaño exacto.
+        let (rotation, area) = unsafe {
+            let rotation = kind.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0);
+            let mut blob = [0u8; std::mem::size_of::<MFVideoArea>()];
+            let area = kind
+                .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut blob, None)
+                .ok()
+                .map(|()| std::ptr::read_unaligned(blob.as_ptr().cast::<MFVideoArea>()));
+            (rotation, area)
+        };
+        // El valor es el giro antihorario del contenido: se deshace en horario.
+        let turns = ((rotation / 90) % 4) as u8;
+        let visible = area
+            .and_then(|a| {
+                let (x, y) = (u32::try_from(a.OffsetX.value).ok()?, u32::try_from(a.OffsetY.value).ok()?);
+                let (w, h) = (u32::try_from(a.Area.cx).ok()?, u32::try_from(a.Area.cy).ok()?);
+                (w > 0 && h > 0 && x + w <= frame.0 && y + h <= frame.1).then_some((x, y, w, h))
+            })
+            .unwrap_or((0, 0, frame.0, frame.1));
+        Self { visible, turns }
+    }
+
+    fn is_identity(&self, frame: (u32, u32)) -> bool {
+        self.turns == 0 && self.visible == (0, 0, frame.0, frame.1)
+    }
+
+    /// Tamaño de la imagen que se muestra.
+    fn size(&self) -> (u32, u32) {
+        let (_, _, w, h) = self.visible;
+        if self.turns % 2 == 1 { (h, w) } else { (w, h) }
+    }
+}
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
@@ -55,9 +101,10 @@ impl Asset {
         // SAFETY: lectura de atributos del tipo nativo de la pista.
         unsafe {
             let native = reader.GetNativeMediaType(VIDEO, 0).ok()?;
-            let (w, h) = unpack(native.GetUINT64(&MF_MT_FRAME_SIZE).ok()?);
-            let rotation = native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0);
-            (w > 0 && h > 0).then_some(((f64::from(w), f64::from(h)), rotation == 90 || rotation == 270))
+            let frame = unpack(native.GetUINT64(&MF_MT_FRAME_SIZE).ok()?);
+            let display = Display::of(&native, frame);
+            let (_, _, w, h) = display.visible;
+            (w > 0 && h > 0).then_some(((f64::from(w), f64::from(h)), display.turns % 2 == 1))
         }
     }
 
@@ -81,11 +128,23 @@ pub struct Pass {
     pool: Option<BufferPool>,
     audio: Option<(u32, u32)>,
     flipped: Vec<u8>,
+    /// Si la imagen se recorta o se gira, cómo, con qué y dónde.
+    display: Option<(Display, Renderer, BufferPool)>,
 }
 
 // SAFETY: el lector se usa desde un solo hilo a la vez (el del reproductor);
 // Media Foundation lo crea en el apartamento multihilo.
 unsafe impl Send for Pass {}
+
+/// Lo necesario para recortar o girar cada imagen, si hace falta.
+fn transform(display: Display, frame: (u32, u32)) -> Option<(Display, Renderer, BufferPool)> {
+    if display.is_identity(frame) {
+        return None;
+    }
+    let renderer = Renderer::new().map_err(|e| log::warn!("Vídeo sin girar ni recortar: {e}")).ok()?;
+    let (w, h) = display.size();
+    Some((display, renderer, BufferPool::new(w, h, Format::Bgra)))
+}
 
 impl Pass {
     /// Abre `path`; sin imagen si `with_video` es falso.
@@ -96,14 +155,21 @@ impl Pass {
             unsafe {
                 reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
                 let mut size = None;
+                let mut display = None;
                 if with_video && let Ok(native) = reader.GetNativeMediaType(VIDEO, 0) {
                     let output = MFCreateMediaType()?;
                     output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                     output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
                     if reader.SetCurrentMediaType(VIDEO, None, &output).is_ok() {
                         reader.SetStreamSelection(VIDEO, true)?;
-                        let current = reader.GetCurrentMediaType(VIDEO).unwrap_or(native);
+                        let current = reader.GetCurrentMediaType(VIDEO).unwrap_or_else(|_| native.clone());
                         size = current.GetUINT64(&MF_MT_FRAME_SIZE).ok().map(unpack).filter(|(w, h)| *w > 0 && *h > 0);
+                        if let Some(frame) = size {
+                            // El giro sólo está en el tipo nativo; el relleno, en el actual.
+                            let mut shown = Display::of(&current, frame);
+                            shown.turns = Display::of(&native, frame).turns;
+                            display = transform(shown, frame);
+                        }
                     }
                 }
                 let mut audio = None;
@@ -120,7 +186,7 @@ impl Pass {
                     }
                 }
                 let pool = size.map(|(w, h)| BufferPool::new(w, h, Format::Bgrx));
-                Ok(Pass { reader, size, pool, audio, flipped: Vec::new() })
+                Ok(Pass { reader, size, pool, audio, flipped: Vec::new(), display })
             }
         };
         let pass = open().map_err(|e| format!("No se pudo abrir el vídeo {path}: {e}"))?;
@@ -166,6 +232,13 @@ impl Pass {
                 log::info!("El vídeo cambió de tamaño: {}×{}", new.0, new.1);
                 self.size = Some(new);
                 self.pool = Some(BufferPool::new(new.0, new.1, Format::Bgrx));
+                // SAFETY: lectura del tipo actual del flujo de vídeo.
+                if let Ok(current) = unsafe { self.reader.GetCurrentMediaType(VIDEO) } {
+                    let turns = self.display.as_ref().map_or(0, |(d, _, _)| d.turns);
+                    let mut shown = Display::of(&current, new);
+                    shown.turns = turns;
+                    self.display = transform(shown, new);
+                }
             }
             let pts = Duration::from_nanos(time.max(0) as u64 * 100);
             let Some(sample) = sample else {
@@ -188,7 +261,23 @@ impl Pass {
                         .map(|s| s as i32)
                 };
                 match sample_image(&sample, size, pool, &mut self.flipped, stride) {
-                    Ok(Some(image)) => return Some(Sample::Video { pts, image }),
+                    Ok(Some(image)) => {
+                        let image = match &mut self.display {
+                            Some((display, renderer, out)) => {
+                                let Some(target) = out.get() else { continue };
+                                let (fw, fh) = (size.0 as f32, size.1 as f32);
+                                let (x, y, w, h) = display.visible;
+                                let uv = [x as f32 / fw, y as f32 / fh, (x + w) as f32 / fw, (y + h) as f32 / fh];
+                                let (ow, oh) = display.size();
+                                let mut quad = Quad::plain(Fill::Image(image), [0.0, 0.0, ow as f32, oh as f32], uv, 1.0);
+                                quad.turns = display.turns;
+                                renderer.render(&target, 0x000000, &[quad]);
+                                target
+                            }
+                            None => image,
+                        };
+                        return Some(Sample::Video { pts, image });
+                    }
                     Ok(None) => continue,
                     Err(_) => return None,
                 }

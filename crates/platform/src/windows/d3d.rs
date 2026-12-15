@@ -23,6 +23,33 @@ pub struct Device {
     pub winrt: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice,
     /// Nombre del adaptador, para la barra de estado y el registro.
     pub adapter: String,
+    multithread: Option<ID3D11Multithread>,
+}
+
+/// Mientras vive, ningún otro hilo usa el contexto inmediato.
+pub struct ContextLock<'a>(Option<&'a ID3D11Multithread>);
+
+impl Drop for ContextLock<'_> {
+    fn drop(&mut self) {
+        if let Some(multithread) = self.0 {
+            // SAFETY: deja la sección que abrió `lock`.
+            unsafe { multithread.Leave() };
+        }
+    }
+}
+
+impl Device {
+    /// La protección multihilo serializa cada llamada, no una secuencia: quien
+    /// fija el estado del contexto y dibuja (varias llamadas) lo hace dentro
+    /// de este cerrojo, para que otro hilo no le cambie el destino a medias.
+    /// Se puede volver a tomar desde el mismo hilo.
+    pub fn lock(&self) -> ContextLock<'_> {
+        if let Some(multithread) = &self.multithread {
+            // SAFETY: sección crítica del propio dispositivo; se deja en `drop`.
+            unsafe { multithread.Enter() };
+        }
+        ContextLock(self.multithread.as_ref())
+    }
 }
 
 // SAFETY: el dispositivo se crea con la protección multihilo activada
@@ -75,10 +102,15 @@ fn create() -> windows::core::Result<Device> {
             (Ok(()), Some(device), Some(context)) => {
                 // SAFETY: interfaces de un dispositivo recién creado.
                 unsafe {
-                    if let Ok(multithread) = context.cast::<ID3D11Multithread>() {
+                    let multithread = context.cast::<ID3D11Multithread>().ok();
+                    if let Some(multithread) = &multithread {
                         let _ = multithread.SetMultithreadProtected(true);
                     }
                     let dxgi: IDXGIDevice = device.cast()?;
+                    // Que un juego a pantalla completa no deje sin GPU al
+                    // compositor. Los valores altos pueden pedir permisos: si
+                    // Windows lo rechaza, se sigue con la prioridad normal.
+                    let _ = dxgi.SetGPUThreadPriority(7);
                     let adapter = dxgi
                         .GetAdapter()
                         .and_then(|a| a.GetDesc())
@@ -88,7 +120,7 @@ fn create() -> windows::core::Result<Device> {
                         })
                         .unwrap_or_default();
                     let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-                    return Ok(Device { device, context, winrt, adapter });
+                    return Ok(Device { device, context, winrt, adapter, multithread });
                 }
             }
             (Err(e), ..) => last = Some(e),

@@ -139,7 +139,8 @@ unsafe impl Sync for ScreenCapture {}
 struct State {
     size: SizeInt32,
     buffers: Option<BufferPool>,
-    last: Option<Instant>,
+    /// Cuándo toca el siguiente frame (rejilla de `fps`).
+    due: Option<Instant>,
 }
 
 impl ScreenCapture {
@@ -167,14 +168,19 @@ impl ScreenCapture {
         .map_err(|e| e.to_string())?;
 
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 240)));
-        let state = Mutex::new(State { size, buffers: None, last: None });
+        // Windows 11 24H2 en adelante: el propio Windows no produce más frames
+        // de los pedidos. Antes no existe y se descartan aquí.
+        let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: (interval.as_nanos() / 100) as i64 * 9 / 10 });
+        let state = Mutex::new(State { size, buffers: None, due: None });
         pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
             let Ok(pool) = pool.ok() else { return Ok(()) };
             let frame = pool.TryGetNextFrame()?;
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            // Margen del 10 %: a 60 Hz un frame de 30 fps llega cada 33,3 ms ± jitter.
-            if state.last.is_some_and(|last| now.duration_since(last) < interval.mul_f64(0.9)) {
+            // Se acepta el primer frame que llega cerca de su hora en la rejilla:
+            // contar desde el último aceptado perdería frames en monitores de
+            // 144 Hz (a 60 fps saldrían unos 48).
+            if state.due.is_some_and(|due| now + interval / 4 < due) {
                 return frame.Close();
             }
             let content = frame.ContentSize()?;
@@ -200,7 +206,8 @@ impl ScreenCapture {
                 }
                 if let Some(image) = state.buffers.as_ref().and_then(BufferPool::get) {
                     image.copy_from(&texture);
-                    state.last = Some(now);
+                    // Si se quedó atrás (pantalla quieta), la rejilla sigue desde ahora.
+                    state.due = Some(state.due.map_or(now, |due| due + interval).max(now + interval * 3 / 4));
                     drop(state);
                     sink(image);
                 }

@@ -14,8 +14,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Media::MediaFoundation::{
+    CODECAPI_AVEncCommonBufferSize, METransformDrainComplete, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_PRIMARIES,
+    MFT_MESSAGE_COMMAND_DRAIN, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFSample, IMFTransform,
@@ -77,15 +79,32 @@ enum Command {
 /// (y se cuentan) en vez de acumular retraso.
 const QUEUE: usize = 4;
 
+/// Al cerrar, lo más que se espera a que salga lo pendiente.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
 pub struct H264Encoder {
-    tx: Option<SyncSender<Command>>,
-    thread: Option<JoinHandle<()>>,
+    tx: std::sync::Mutex<Option<SyncSender<Command>>>,
+    thread: std::sync::Mutex<Option<JoinHandle<()>>>,
     name: String,
     hardware: bool,
     failed: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     /// Bytes de un fotograma NV12 del tamaño configurado.
     frame_bytes: usize,
+    /// Búferes ya entregados al MFT, para el siguiente fotograma.
+    spare: Spare,
+}
+
+type Spare = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+/// Búferes libres guardados como mucho.
+const SPARE: usize = 4;
+
+fn recycle(spare: &Spare, buffer: Vec<u8>) {
+    let mut free = spare.lock().unwrap_or_else(|e| e.into_inner());
+    if free.len() < SPARE {
+        free.push(buffer);
+    }
 }
 
 impl H264Encoder {
@@ -97,6 +116,8 @@ impl H264Encoder {
         let thread_failed = failed.clone();
         let frame_bytes = cfg.width as usize * cfg.height as usize * 3 / 2;
         let cfg = cfg.clone();
+        let spare = Spare::default();
+        let thread_spare = spare.clone();
         let thread = std::thread::Builder::new()
             .name("butake-live-h264".into())
             .spawn(move || {
@@ -112,6 +133,7 @@ impl H264Encoder {
                     }
                 };
                 let mut sink = sink;
+                encoder.spare = Some(thread_spare);
                 let result = if encoder.is_async { encoder.run_async(&rx, &mut sink) } else { encoder.run_sync(&rx, &mut sink) };
                 if let Err(e) = result {
                     log::error!("El codificador H.264 ({}) falló: {e}", encoder.name);
@@ -123,7 +145,7 @@ impl H264Encoder {
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok((name, hardware))) => {
                 log::info!("Codificador H.264: {name} ({})", if hardware { "hardware" } else { "software" });
-                Ok(Self { tx: Some(tx), thread: Some(thread), name, hardware, failed, dropped: Arc::default(), frame_bytes })
+                Ok(Self { tx: std::sync::Mutex::new(Some(tx)), thread: std::sync::Mutex::new(Some(thread)), name, hardware, failed, dropped: Arc::default(), frame_bytes, spare })
             }
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -136,7 +158,8 @@ impl H264Encoder {
     /// Manda un fotograma NV12 (`width * height * 3 / 2` bytes). `false` si se
     /// descartó porque la cola estaba llena o el codificador falló.
     pub fn submit(&self, nv12: Vec<u8>, pts: i64, duration: i64, keyframe: bool) -> bool {
-        let Some(tx) = &self.tx else { return false };
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = tx.as_ref() else { return false };
         // Otro tamaño haría leer al MFT fuera del búfer.
         if nv12.len() != self.frame_bytes {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -151,8 +174,24 @@ impl H264Encoder {
         }
     }
 
+    /// Cierra la entrada y espera a que salga todo lo que el codificador aún
+    /// tenía (los últimos fotogramas de una grabación). Después no acepta más.
+    pub fn finish(&self) {
+        // Al cerrarse el canal, el hilo codifica lo pendiente, vacía el MFT y lo libera.
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+
+    /// Un búfer para el siguiente fotograma (uno ya usado si hay).
+    pub fn spare_buffer(&self) -> Vec<u8> {
+        self.spare.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+    }
+
     pub fn set_bitrate(&self, kbps: u32) {
-        if let Some(tx) = &self.tx {
+        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let _ = tx.send(Command::Bitrate(kbps));
         }
     }
@@ -176,11 +215,7 @@ impl H264Encoder {
 
 impl Drop for H264Encoder {
     fn drop(&mut self) {
-        // Al cerrarse el canal, el hilo sale de su bucle y libera el MFT.
-        self.tx = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.finish();
     }
 }
 
@@ -196,6 +231,7 @@ struct Mft {
     provides_samples: bool,
     out_size: u32,
     cfg: H264Config,
+    spare: Option<Spare>,
 }
 
 fn activates(flags: MFT_ENUM_FLAG) -> Vec<IMFActivate> {
@@ -294,6 +330,11 @@ impl Mft {
                     }
                     let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
                     let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+                    // Antes de los tipos: algunos codificadores (el de Microsoft)
+                    // sólo atienden lo que se fija antes de `SetOutputType`.
+                    let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(cfg.gop_frames.max(1)));
+                    // Búfer de un segundo: limita los picos que atascan el RTMP.
+                    let _ = codec.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(bps));
                 }
                 let size = pack(cfg.width, cfg.height);
                 let rate = pack(cfg.fps.max(1), 1);
@@ -310,6 +351,16 @@ impl Mft {
                     Profile::High => eAVEncH264VProfile_High,
                 };
                 out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)?;
+                // Color en el flujo (VUI): sin esto, algunos reproductores
+                // suponen BT.601 y los colores salen algo desviados.
+                for (key, value) in [
+                    (&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32),
+                    (&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32),
+                    (&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32),
+                    (&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32),
+                ] {
+                    let _ = out_type.SetUINT32(key, value);
+                }
                 mft.SetOutputType(output, &out_type, 0)?;
                 let in_type = MFCreateMediaType()?;
                 in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -319,6 +370,8 @@ impl Mft {
                 in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
                 in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
                 in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+                let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                let _ = in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
                 mft.SetInputType(input, &in_type, 0)?;
                 if let Some(codec) = &codec {
                     let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(cfg.gop_frames.max(1)));
@@ -339,6 +392,7 @@ impl Mft {
                     provides_samples: info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0,
                     out_size: info.cbSize.max(cfg.width * cfg.height),
                     cfg: cfg.clone(),
+                    spare: None,
                 })
             }
         };
@@ -465,10 +519,18 @@ impl Mft {
                 Command::Bitrate(kbps) => self.set_bitrate(kbps),
                 Command::Frame { nv12, pts, duration, keyframe } => {
                     self.feed(&nv12, pts, duration, keyframe)?;
+                    self.give_back(nv12);
                     while self.pull(sink)? {}
                 }
             }
         }
+        // Lo que el MFT aún retiene sale con un vaciado.
+        // SAFETY: mensajes al MFT de este hilo.
+        unsafe {
+            self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+            self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+        }
+        while self.pull(sink)? {}
         Ok(())
     }
 
@@ -479,7 +541,11 @@ impl Mft {
         let mut pending: VecDeque<(Vec<u8>, i64, i64, bool)> = VecDeque::new();
         let mut wanted = 0u32;
         let mut open = true;
+        let mut closing: Option<Instant> = None;
         while open || !pending.is_empty() {
+            if closing.is_some_and(|t| t.elapsed() > CLOSE_WAIT) {
+                break;
+            }
             loop {
                 match rx.try_recv() {
                     Ok(Command::Bitrate(kbps)) => self.set_bitrate(kbps),
@@ -495,8 +561,11 @@ impl Mft {
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        open = false;
-                        pending.clear();
+                        // Se codifica lo que quedó en cola (como mucho `CLOSE_WAIT`).
+                        if open {
+                            open = false;
+                            closing = Some(Instant::now());
+                        }
                         break;
                     }
                 }
@@ -522,6 +591,7 @@ impl Mft {
                 && let Some((nv12, pts, duration, keyframe)) = pending.pop_front()
             {
                 self.feed(&nv12, pts, duration, keyframe)?;
+                self.give_back(nv12);
                 wanted -= 1;
                 busy = true;
             }
@@ -532,14 +602,47 @@ impl Mft {
                         Ok(Command::Bitrate(kbps)) => self.set_bitrate(kbps),
                         Ok(Command::Frame { nv12, pts, duration, keyframe }) => pending.push_back((nv12, pts, duration, keyframe)),
                         Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => open = false,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            if open {
+                                open = false;
+                                closing = Some(Instant::now());
+                            }
+                        }
                     }
                 } else {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
         }
+        // Vacía el MFT: avisa con METransformHaveOutput por lo que retenía y
+        // con METransformDrainComplete al acabar.
+        // SAFETY: mensajes al MFT de este hilo; eventos consultados sin esperar.
+        unsafe {
+            self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+            self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+            let deadline = Instant::now() + CLOSE_WAIT;
+            while Instant::now() < deadline {
+                match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(event) => {
+                        let kind = event.GetType()?;
+                        if kind == METransformHaveOutput.0 as u32 {
+                            self.pull(sink)?;
+                        } else if kind == METransformDrainComplete.0 as u32 {
+                            break;
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => std::thread::sleep(Duration::from_millis(1)),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn give_back(&self, buffer: Vec<u8>) {
+        if let Some(spare) = &self.spare {
+            recycle(spare, buffer);
+        }
     }
 
     fn close(&self) {

@@ -74,6 +74,10 @@ struct Inner {
     /// Lienzos que la interfaz muestra (el vertical sólo si está a la vista).
     preview_canvases: Mutex<Vec<Canvas>>,
     previews: Mutex<[Option<Arc<PreviewImage>>; 2]>,
+    /// Ticks que el compositor no llegó a componer mientras se emitía o grababa.
+    frames_lagged: AtomicU64,
+    /// Fotogramas compuestos por segundo, medidos (bits de un `f32`).
+    render_fps: std::sync::atomic::AtomicU32,
     stop: std::sync::atomic::AtomicBool,
     session: Mutex<Option<Session>>,
     /// Lo que codifica el hilo del compositor: se publica al cambiar la sesión.
@@ -183,13 +187,21 @@ fn compose_canvas(
     overlays: &Overlays,
     clock: Instant,
     frame_for: &mut dyn FnMut(&SourceKind) -> Option<PixelBuffer>,
-) -> Option<(PixelBuffer, Option<(PixelBuffer, bool)>)> {
+) -> Option<Composed> {
     compositor.begin(size, clock, overlays);
     let (w, h) = (size.0 as f32, size.1 as f32);
+    let mut drawn = None;
     let program = match from {
         None => {
             let quads = compositor.quads(scene, overlays, &mut *frame_for);
-            compositor.draw(size, &quads)?
+            // Nada cambió (escena quieta): el mismo fotograma, sin dibujar.
+            if let Some((program, alert)) = compositor.reuse(size, &quads) {
+                compositor.end();
+                return Some(Composed { program, alert, fresh: false });
+            }
+            let program = compositor.draw(size, &quads)?;
+            drawn = Some(quads);
+            program
         }
         Some((from, t, TransitionKind::FadeToBlack)) => {
             let (shown, opacity) = if t < 0.5 { (from, 1.0 - ease(t * 2.0)) } else { (scene, ease(t * 2.0 - 1.0)) };
@@ -216,9 +228,18 @@ fn compose_canvas(
         all.extend_from_slice(quads);
         (all, test)
     });
-    compositor.end();
     let alert = alert.and_then(|(quads, test)| Some((compositor.draw(size, &quads)?, test)));
-    Some((program, alert))
+    compositor.remember(drawn.map(|quads| (size.0, size.1, quads, program.clone(), alert.clone())));
+    compositor.end();
+    Some(Composed { program, alert, fresh: true })
+}
+
+/// Un lienzo compuesto: el programa, la versión con la alerta de Twitch (y
+/// si es una prueba) y si es nuevo o el mismo del fotograma anterior.
+struct Composed {
+    program: PixelBuffer,
+    alert: Option<(PixelBuffer, bool)>,
+    fresh: bool,
 }
 
 /// Hilo del bitrate dinámico: cada `ADAPT_INTERVAL` mira la cola de envío de
@@ -261,6 +282,22 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
         platform::process::register_media_thread("Playback");
         let mut compositors: [Option<Compositor>; 2] = [None, None];
         let mut seq = 0u64;
+        // Ciclos compuestos (para las lecturas sin espera) y ritmo: cada
+        // fotograma cae en su tick de la rejilla de `fps`, sin acumular retraso.
+        let mut cycle = 0u64;
+        let mut next = Instant::now();
+        let mut previous_tick: Option<(u32, u64)> = None;
+        // Ciclos que el preview aún se lee tras el último cambio, para que el
+        // último fotograma salga de las lecturas en vuelo.
+        let mut preview_settle = [0u8; 2];
+        let mut last_preview_size = [(0u32, 0u32); 2];
+        // NV12 por lienzo y versión (programa, con alerta), reutilizados.
+        let mut nv12_out: [[Vec<u8>; 2]; 2] = Default::default();
+        let mut was_encoding = false;
+        let (mut fps_window, mut fps_frames) = (Instant::now(), 0u32);
+        // Mientras se codifica: sin reposo ni ahorro de energía (y sin apagar la
+        // pantalla si se captura, o la captura se quedaría en negro).
+        let mut activity: Option<platform::process::Activity> = None;
         loop {
             let Some(inner) = weak.upgrade() else { break };
             if inner.stop.load(Ordering::Relaxed) {
@@ -269,14 +306,43 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
             let video = inner.video.lock().clone();
             let encoding = inner.encoding.lock().clone();
             let fps = if video.eco_preview && encoding.is_none() { video.fps.min(30) } else { video.fps }.clamp(1, 120);
-            let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-            let started = Instant::now();
             let visible = super::sys::now_ns().saturating_sub(inner.preview_seen_ns.load(Ordering::Relaxed)) < PREVIEW_STALE_NS;
             if !visible && encoding.is_none() {
                 drop(inner);
                 std::thread::sleep(Duration::from_millis(100));
+                next = Instant::now();
+                previous_tick = None;
                 continue;
             }
+            let now = Instant::now();
+            if next > now {
+                drop(inner);
+                std::thread::sleep(next - now);
+                continue;
+            }
+            let (index, started, following) = super::sys::video_ticks(now, fps);
+            next = following;
+            // Ticks enteros que se pasaron sin componer: el equipo no da abasto.
+            if let Some((old_fps, last)) = previous_tick.replace((fps, index))
+                && old_fps == fps
+                && index > last + 1
+                && encoding.is_some()
+            {
+                inner.frames_lagged.fetch_add(index - last - 1, Ordering::Relaxed);
+            }
+            cycle += 1;
+            fps_frames += 1;
+            let window = now.saturating_duration_since(fps_window);
+            if window >= Duration::from_secs(1) {
+                let measured = fps_frames as f32 / window.as_secs_f32();
+                inner.render_fps.store(measured.to_bits(), Ordering::Relaxed);
+                (fps_window, fps_frames) = (now, 0);
+            }
+            if was_encoding && encoding.is_none() {
+                compositors.iter_mut().flatten().for_each(Compositor::stop_encoding);
+                nv12_out = Default::default();
+            }
+            was_encoding = encoding.is_some();
             let mut canvases = if visible { inner.preview_canvases.lock().clone() } else { Vec::new() };
             for (canvas, _, _) in encoding.iter().flat_map(|e| &e.targets) {
                 if !canvases.contains(canvas) {
@@ -308,6 +374,13 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
             let twitch = inner.twitch_dests.lock().clone();
             let slots: HashMap<CaptureKey, Arc<FrameSlot>> =
                 inner.captures.lock().iter().map(|(key, entry)| (key.clone(), entry.slot.clone())).collect();
+            let keep_display = encoding.is_some()
+                && slots.keys().any(|key| matches!(key, CaptureKey::Display { .. } | CaptureKey::Window(_)));
+            if encoding.is_some() != activity.is_some() || activity.as_ref().is_some_and(|a| a.keeps_display() != keep_display) {
+                // La nueva antes de soltar la anterior: Windows no ve un hueco.
+                let next = encoding.is_some().then(|| platform::process::Activity::begin(keep_display));
+                activity = next;
+            }
             let preview_sizes = *inner.preview_size.lock();
             let mut sizes: HashMap<u64, (f32, f32)> = HashMap::new();
             let mut chat_rects = [None, None];
@@ -326,42 +399,58 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                 let from_view = transition.as_ref().map(|t| (t.from.for_canvas(canvas), t.progress(started), t.kind));
                 let from = from_view.as_ref().map(|(scene, t, kind)| (scene, *t, *kind));
                 let mut frame_for = |kind: &SourceKind| CaptureKey::for_source(kind).and_then(|key| slots.get(&key)?.get());
-                let Some((program, alert)) =
+                let Some(Composed { program, alert, fresh }) =
                     compose_canvas(compositor, &view, from, size, &overlays, started, &mut frame_for)
                 else {
                     continue;
                 };
                 sizes.extend(compositor.native_sizes.iter().map(|(k, v)| (*k, *v)));
                 chat_rects[ix(canvas)] = compositor.chat_rect;
-                if let Some(encoding) = &encoding {
+                if let Some(encoding) = encoding.as_ref().filter(|e| started >= e.started) {
                     // Lo que va sólo a Twitch lleva la alerta (salvo las pruebas).
                     let dests: Vec<bool> = twitch.values().filter(|(c, _)| *c == canvas).map(|(_, t)| *t).collect();
                     // Durante una transición no, como en macOS.
                     let twitch_only = !dests.is_empty() && dests.iter().all(|t| *t) && transition.is_none();
                     let pts_ms = started.saturating_duration_since(encoding.started).as_millis() as u64;
                     let duration_ms = (1000 / u64::from(fps)).max(1);
-                    let (mut common, mut with_alert) = (None::<Vec<u8>>, None::<Vec<u8>>);
+                    // Cada versión se convierte y se lee una vez por ciclo; la
+                    // lectura es la de uno o dos ciclos antes, con su pts.
+                    let mut read: [Option<Option<u64>>; 2] = [None, None];
                     for (_, encoder, hub) in encoding.targets.iter().filter(|(c, _, _)| *c == canvas) {
                         let live = hub.as_ref().is_some_and(|h| h.broadcaster.read().is_some());
                         let alert_image = alert.as_ref().filter(|(_, test)| live && twitch_only && !test).map(|(image, _)| image);
-                        let (cache, image) = match alert_image {
-                            Some(image) => (&mut with_alert, image),
-                            None => (&mut common, &program),
+                        let (variant, image) = match alert_image {
+                            Some(image) => (1, image),
+                            None => (0, &program),
                         };
-                        if cache.is_none() {
-                            let mut nv12 = Vec::new();
-                            *cache = compositor.nv12(image, &mut nv12).then_some(nv12);
-                        }
-                        if let Some(nv12) = cache {
-                            encoder.encode_nv12(nv12.clone(), pts_ms, duration_ms);
+                        let out = &mut nv12_out[ix(canvas)][variant];
+                        let pts = *read[variant].get_or_insert_with(|| compositor.nv12(image, variant == 1, pts_ms, cycle, out));
+                        if let Some(pts) = pts {
+                            // Un búfer que el codificador ya usó: sin reservar memoria nueva.
+                            let mut frame = encoder.spare_buffer();
+                            frame.clear();
+                            frame.extend_from_slice(out);
+                            encoder.encode_nv12(frame, pts, duration_ms);
                         }
                     }
                 }
-                if visible && inner.preview_canvases.lock().contains(&canvas) {
+                let i = ix(canvas);
+                if fresh || preview_sizes[i] != last_preview_size[i] {
+                    preview_settle[i] = 3;
+                    last_preview_size[i] = preview_sizes[i];
+                }
+                // Escena quieta: el preview ya muestra este fotograma. Si no se
+                // ve, al volver a verse se lee de nuevo.
+                let in_preview = visible && inner.preview_canvases.lock().contains(&canvas);
+                if !in_preview {
+                    preview_settle[i] = 3;
+                } else if preview_settle[i] > 0 {
+                    preview_settle[i] -= 1;
                     seq += 1;
                     let shown = alert.as_ref().map_or(&program, |(image, _)| image);
-                    let preview = compositor.render_preview(shown, preview_sizes[ix(canvas)], seq);
-                    inner.previews.lock()[ix(canvas)] = preview.map(Arc::new);
+                    if let Some(preview) = compositor.render_preview(shown, preview_sizes[i], seq, cycle) {
+                        inner.previews.lock()[i] = Some(Arc::new(preview));
+                    }
                 }
             }
             *inner.native_sizes.lock() = sizes;
@@ -373,8 +462,7 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
             if compositors.iter().all(Option::is_none) {
                 // Sin Direct3D: no reintentar a todo ritmo.
                 std::thread::sleep(Duration::from_secs(1));
-            } else if let Some(rest) = interval.checked_sub(started.elapsed()) {
-                std::thread::sleep(rest);
+                next = Instant::now();
             }
         }
     };
@@ -484,6 +572,8 @@ impl Engine {
             preview_tx,
             preview_canvases: Mutex::new(vec![Canvas::Main]),
             previews: Mutex::new([None, None]),
+            frames_lagged: AtomicU64::new(0),
+            render_fps: std::sync::atomic::AtomicU32::new(0),
             stop: std::sync::atomic::AtomicBool::new(false),
             session: Mutex::new(None),
             encoding: Mutex::new(None),
@@ -1215,13 +1305,30 @@ impl Engine {
     }
 
     pub fn stop_record(&self) -> Option<PathBuf> {
+        // Codificador propio de la grabación: se deja de alimentar y se vacía
+        // antes de cerrar el MP4, para no perder sus últimos fotogramas.
+        let own = {
+            let mut guard = self.inner.session.lock();
+            let own = guard.as_mut().and_then(|s| s.recording.take());
+            if let (Some(session), Some(pipeline)) = (guard.as_ref(), own.as_ref()) {
+                session.audio.remove(&pipeline.hub);
+            }
+            self.publish_encoding(guard.as_ref());
+            own
+        };
+        if let Some(pipeline) = &own {
+            pipeline.encoder.finish();
+        }
         let hubs: Vec<Arc<Hub>> = self
             .inner
             .session
             .lock()
             .as_ref()
-            .map(|s| s.recording.iter().chain(s.pipelines[0].iter()).map(|p| p.hub.clone()).collect())
-            .unwrap_or_default();
+            .map(|s| s.recording.iter().chain(s.pipelines[0].iter()).map(|p| p.hub.clone()).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(own.as_ref().map(|p| p.hub.clone()))
+            .collect();
         let mut path = None;
         for hub in hubs {
             if let Some(r) = hub.recorder.write().take() {
@@ -1256,7 +1363,8 @@ impl Engine {
             stream_secs: stream_started.map_or(0, |t| t.elapsed().as_secs()),
             record_secs: record_started.map_or(0, |t| t.elapsed().as_secs()),
             mem_mb: platform::process::phys_footprint().map_or(0.0, |b| b as f32 / 1_048_576.0),
-            render_fps: self.inner.video.lock().fps as f32,
+            render_fps: f32::from_bits(self.inner.render_fps.load(Ordering::Relaxed)),
+            frames_lagged: self.inner.frames_lagged.load(Ordering::Relaxed),
             ..Stats::default()
         };
         if let Some(session) = self.inner.session.lock().as_ref() {

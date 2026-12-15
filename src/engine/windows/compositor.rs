@@ -42,8 +42,34 @@ pub fn countdown_size(countdown: &Countdown) -> Option<(f32, f32)> {
 pub struct PreviewImage {
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    /// Se lo lleva quien lo pinta (`take_bgra`), sin copiarlo.
+    bgra: std::sync::Mutex<Vec<u8>>,
     pub seq: u64,
+}
+
+impl PreviewImage {
+    /// Los píxeles (BGRA); la segunda vez, vacío.
+    pub fn take_bgra(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.bgra.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Lecturas sin esperas de cada compositor (ver `Renderer::read_async`).
+const READ_PREVIEW: u32 = 0;
+const READ_PROGRAM: u32 = 1;
+const READ_ALERT: u32 = 2;
+
+/// Ancho, alto, rectángulos, programa y alerta de un fotograma recién dibujado.
+pub(super) type Remembered = (u32, u32, Vec<Quad>, PixelBuffer, Option<(PixelBuffer, bool)>);
+
+/// Lo dibujado en el último fotograma: si el siguiente pide exactamente lo
+/// mismo, se reutiliza sin volver a dibujar.
+struct LastFrame {
+    size: (u32, u32),
+    quads: Vec<Quad>,
+    alert: Option<(Vec<Quad>, bool)>,
+    program: PixelBuffer,
+    alert_image: Option<(PixelBuffer, bool)>,
 }
 
 pub(super) const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -111,6 +137,7 @@ pub struct Compositor {
     program: Option<BufferPool>,
     preview: Option<BufferPool>,
     cache: HashMap<u64, Vec<Cached>>,
+    last: Option<LastFrame>,
     chat: ChatState,
     feeds: HashMap<u64, super::chat_feed::Feed>,
     alert: super::alerts::AlertState,
@@ -133,6 +160,7 @@ impl Compositor {
                 program: None,
                 preview: None,
                 cache: HashMap::new(),
+                last: None,
                 chat: ChatState::default(),
                 feeds: HashMap::new(),
                 alert: Default::default(),
@@ -150,21 +178,63 @@ impl Compositor {
         }
     }
 
-    /// Imagen de la fuente para esta versión, de la caché o hecha con `make`.
-    fn cached(&mut self, source: &Source, detail: Detail, make: impl FnOnce() -> Option<Card>) -> Option<PixelBuffer> {
+    /// Imagen de la fuente para esta versión, de la caché o hecha con `make`
+    /// en otro hilo (dibujar una tarjeta puede costar varios milisegundos, más
+    /// que un fotograma). Mientras tanto sigue la versión anterior; en el chat,
+    /// que cambia de mensaje, nada hasta que esté.
+    fn cached(
+        &mut self,
+        source: &Source,
+        detail: Detail,
+        make: impl FnOnce() -> Option<Card> + Send + 'static,
+    ) -> Option<PixelBuffer> {
+        let chat = matches!(detail, Detail::Chat(..));
         let entries = self.cache.entry(source.id).or_default();
-        if let Some(hit) = entries.iter().find(|e| e.kind == source.kind && e.detail == detail) {
-            return hit.image.clone();
+        entries.retain(|e| e.kind == source.kind);
+        let previous = |entries: &[Cached]| {
+            if chat {
+                return None;
+            }
+            entries.iter().rev().find(|e| e.loading.is_none() && e.image.is_some()).and_then(|e| e.image.clone())
+        };
+        if let Some(i) = entries.iter().position(|e| e.detail == detail) {
+            if let Some(rx) = &entries[i].loading {
+                match rx.try_recv() {
+                    Ok(bitmap) => {
+                        entries[i].loading = None;
+                        entries[i].image = bitmap.as_ref().and_then(cards::upload);
+                        if !chat {
+                            // Lista la nueva versión: las anteriores sobran.
+                            let ready = entries.remove(i);
+                            entries.clear();
+                            entries.push(ready);
+                            return entries[0].image.clone();
+                        }
+                    }
+                    Err(TryRecvError::Empty) => return previous(entries),
+                    Err(TryRecvError::Disconnected) => entries[i].loading = None,
+                }
+            }
+            return entries[i].image.clone();
         }
-        // Se quedan las versiones anteriores del mensaje (salen mientras entra
-        // el nuevo); lo demás se suelta antes de dibujar lo nuevo.
-        entries.retain(|e| matches!((&e.detail, &detail), (Detail::Chat(..), Detail::Chat(..))) && e.kind == source.kind);
+        if !chat {
+            // De las anteriores basta la última lista (se ve mientras tanto).
+            let keep = entries.iter().rposition(|e| e.loading.is_none() && e.image.is_some());
+            let kept = keep.map(|k| entries.swap_remove(k));
+            entries.clear();
+            entries.extend(kept);
+        }
+        // Se quedan las versiones anteriores del mensaje (salen mientras entra el nuevo).
         while entries.len() >= 4 {
             entries.remove(0);
         }
-        let image = make().and_then(|card| cards::rasterize(&card));
-        entries.push(Cached { kind: source.kind.clone(), detail, image: image.clone(), loading: None });
-        image
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        platform::process::spawn_detached("butake-live-card", move || {
+            let _ = tx.send(make().and_then(|card| cards::rasterize_bitmap(&card)));
+        });
+        let shown = previous(entries);
+        entries.push(Cached { kind: source.kind.clone(), detail, image: None, loading: Some(rx) });
+        shown
     }
 
     /// Imagen de archivo: se decodifica en otro hilo; mientras tanto no se dibuja.
@@ -202,14 +272,16 @@ impl Compositor {
         match &source.kind {
             SourceKind::Image { path } => self.file_image(source, path),
             SourceKind::Text { text, size, rgb } => {
-                self.cached(source, Detail::Static, || cards::text_card(text, *size, *rgb))
+                let (text, size, rgb) = (text.clone(), *size, *rgb);
+                self.cached(source, Detail::Static, move || cards::text_card(&text, size, rgb))
             }
             SourceKind::Countdown(countdown) => {
                 let detail = Detail::Countdown {
                     seconds: countdown.remaining_secs(now_ms),
                     finished: countdown.is_finished(now_ms),
                 };
-                self.cached(source, detail, || cards::countdown_card(&countdown.display_text(now_ms), &countdown.style))
+                let (text, style) = (countdown.display_text(now_ms), countdown.style.clone());
+                self.cached(source, detail, move || cards::countdown_card(&text, &style))
             }
             _ => None,
         }
@@ -296,7 +368,10 @@ impl Compositor {
         let any_leaving = !self.chat.leaving.is_empty();
         for (chat, pose, current) in shown {
             let detail = Detail::Chat(chat.clone(), wrap.round() as u32);
-            let Some(image) = self.cached(source, detail, || cards::chat_card(&chat, style, wrap)) else { continue };
+            let (card_chat, card_style) = (chat.clone(), style.clone());
+            let Some(image) = self.cached(source, detail, move || cards::chat_card(&card_chat, &card_style, wrap)) else {
+                continue;
+            };
             let (iw, ih) = (image.width() as f32, image.height() as f32);
             if current {
                 self.native_sizes.insert(source.id, (iw, ih));
@@ -357,19 +432,53 @@ impl Compositor {
         (!self.alert.quads.is_empty()).then_some((self.alert.quads.as_slice(), self.alert.preview_only))
     }
 
-    /// `program` en NV12 (BT.709, rango limitado) para el codificador.
-    pub fn nv12(&mut self, program: &PixelBuffer, out: &mut Vec<u8>) -> bool {
-        self.renderer.to_nv12(program, out)
+    /// `image` en NV12 (BT.709, rango limitado) para el codificador, sin
+    /// esperar a la GPU: deja en `out` el de uno o dos ciclos antes y devuelve
+    /// su `pts`. `alert`: la versión con la alerta de Twitch.
+    pub fn nv12(&mut self, image: &PixelBuffer, alert: bool, pts: u64, cycle: u64, out: &mut Vec<u8>) -> Option<u64> {
+        let key = if alert { READ_ALERT } else { READ_PROGRAM };
+        self.renderer.nv12_async(key, image, pts, cycle, out)
     }
 
-    /// Escala `program` al tamaño del preview y lo lee a la memoria.
-    pub fn render_preview(&mut self, program: &PixelBuffer, size: (u32, u32), seq: u64) -> Option<PreviewImage> {
+    /// Sin codificar: suelta las texturas de lectura del codificador.
+    pub fn stop_encoding(&mut self) {
+        self.renderer.drop_readback(READ_PROGRAM);
+        self.renderer.drop_readback(READ_ALERT);
+    }
+
+    /// Escala `program` al tamaño del preview y lo lee a la memoria sin
+    /// esperar a la GPU: devuelve el de uno o dos ciclos antes, si hay.
+    pub fn render_preview(&mut self, program: &PixelBuffer, size: (u32, u32), seq: u64, cycle: u64) -> Option<PreviewImage> {
         let (pw, ph) = (size.0.max(2), size.1.max(2));
         let target = pool_for(&mut self.preview, (pw, ph))?;
         let quad = Quad::plain(Fill::Image(program.clone()), [0.0, 0.0, pw as f32, ph as f32], FULL_UV, 1.0);
         self.renderer.render(&target, 0x000000, &[quad]);
         let mut bgra = Vec::new();
-        self.renderer.read(&target, &mut bgra).then_some(PreviewImage { width: pw, height: ph, bgra, seq })
+        let seq = self.renderer.read_async(READ_PREVIEW, &target, seq, cycle, &mut bgra)?;
+        Some(PreviewImage { width: pw, height: ph, bgra: std::sync::Mutex::new(bgra), seq })
+    }
+
+    /// Guarda lo dibujado para `reuse`; `None` lo olvida (transiciones).
+    pub(super) fn remember(&mut self, frame: Option<Remembered>) {
+        self.last = frame.map(|(w, h, quads, program, alert_image)| LastFrame {
+            size: (w, h),
+            quads,
+            alert: self.alert_quads().map(|(q, t)| (q.to_vec(), t)),
+            program,
+            alert_image,
+        });
+    }
+
+    /// El fotograma anterior si `quads` (y las de la alerta) son las mismas.
+    pub(super) fn reuse(&self, size: (u32, u32), quads: &[Quad]) -> Option<(PixelBuffer, Option<(PixelBuffer, bool)>)> {
+        let last = self.last.as_ref()?;
+        let alert = self.alert_quads();
+        let same_alert = match (&last.alert, alert) {
+            (None, None) => true,
+            (Some((a, t)), Some((b, u))) => a.as_slice() == b && *t == u,
+            _ => false,
+        };
+        (last.size == size && last.quads == quads && same_alert).then(|| (last.program.clone(), last.alert_image.clone()))
     }
 }
 

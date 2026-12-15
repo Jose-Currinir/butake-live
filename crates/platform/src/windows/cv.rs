@@ -6,10 +6,11 @@
 //! a la memoria del sistema. Clonarlo sólo cuenta una referencia más.
 
 use super::d3d;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Texture2D,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_SAMPLE_DESC};
 
@@ -25,6 +26,11 @@ pub enum Format {
 }
 
 impl Format {
+    /// Formato de textura de Direct3D.
+    pub fn dxgi_format(self) -> DXGI_FORMAT {
+        self.dxgi()
+    }
+
     fn dxgi(self) -> DXGI_FORMAT {
         match self {
             Format::Bgra | Format::Pbgra => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -38,6 +44,10 @@ struct Inner {
     width: u32,
     height: u32,
     format: Format,
+    /// Vistas para leerla y dibujar en ella, creadas la primera vez que se
+    /// piden (crearlas en cada fotograma cuesta una llamada al controlador).
+    srv: OnceLock<Option<ID3D11ShaderResourceView>>,
+    rtv: OnceLock<Option<ID3D11RenderTargetView>>,
 }
 
 // SAFETY: la textura es del dispositivo compartido, creado con protección
@@ -81,7 +91,7 @@ impl PixelBuffer {
         let mut texture = None;
         // SAFETY: descripción válida, sin datos iniciales; salida local.
         unsafe { device.device.CreateTexture2D(&desc, None, Some(&mut texture)) }.ok()?;
-        Some(Self(Arc::new(Inner { texture: texture?, width, height, format })))
+        Some(Self(Arc::new(Inner { texture: texture?, width, height, format, srv: OnceLock::new(), rtv: OnceLock::new() })))
     }
 
     /// Imagen nueva con `data` (`width * 4` bytes por fila). Para lo que se
@@ -110,6 +120,34 @@ impl PixelBuffer {
     /// La textura, para el compositor y el codificador.
     pub fn texture(&self) -> &ID3D11Texture2D {
         &self.0.texture
+    }
+
+    /// Vista para leerla en un shader (la misma en cada llamada).
+    pub fn shader_view(&self) -> Option<&ID3D11ShaderResourceView> {
+        self.0
+            .srv
+            .get_or_init(|| {
+                let device = d3d::device()?;
+                let mut view = None;
+                // SAFETY: textura del dispositivo compartido; salida local.
+                unsafe { device.device.CreateShaderResourceView(&self.0.texture, None, Some(&mut view)) }.ok()?;
+                view
+            })
+            .as_ref()
+    }
+
+    /// Vista para dibujar en ella (la misma en cada llamada).
+    pub fn target_view(&self) -> Option<&ID3D11RenderTargetView> {
+        self.0
+            .rtv
+            .get_or_init(|| {
+                let device = d3d::device()?;
+                let mut view = None;
+                // SAFETY: textura del dispositivo compartido; salida local.
+                unsafe { device.device.CreateRenderTargetView(&self.0.texture, None, Some(&mut view)) }.ok()?;
+                view
+            })
+            .as_ref()
     }
 
     /// Copia en la GPU la región `width`×`height` de arriba a la izquierda de
