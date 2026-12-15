@@ -39,7 +39,7 @@ mod tests {
 
     #[test]
     fn swaps_folders() {
-        let dir = std::env::temp_dir().join(format!("midulive-swap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("butake-live-swap-{}", std::process::id()));
         let (a, b) = (dir.join("a"), dir.join("b"));
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();

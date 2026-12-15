@@ -4,7 +4,7 @@
 //!
 //! La seguridad no depende de GitHub ni de la red: antes de instalar nada se
 //! exige que la app descargada esté firmada con el Developer ID del equipo que
-//! publica Midulive y notarizada por Apple (lo mismo que comprueba Gatekeeper al
+//! publica Butake Live y notarizada por Apple (lo mismo que comprueba Gatekeeper al
 //! abrir una app descargada). El SHA-256 de la release sólo detecta descargas
 //! corruptas. Como la versión nueva va firmada con la misma identidad, macOS
 //! conserva los permisos de pantalla, cámara, micro y Accesibilidad.
@@ -16,12 +16,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Repositorio de GitHub del que salen las versiones.
-pub const REPO: &str = "midudev/midulive";
-const BUNDLE_ID: &str = "dev.midu.midulive";
+/// Repositorio de GitHub del que salen las versiones (`owner/repo`), fijado al
+/// compilar con `BUTAKE_LIVE_REPO`. Sin él no se buscan actualizaciones: un fork
+/// nunca debe instalar las versiones de otro proyecto.
+pub const REPO: &str = match option_env!("BUTAKE_LIVE_REPO") {
+    Some(repo) => repo,
+    None => "",
+};
+const BUNDLE_ID: &str = "cl.butake.live";
 /// Equipo del certificado «Developer ID Application» que firma las versiones.
-const TEAM_ID: &str = "P4DNBM9D8V";
-const APP_NAME: &str = "Midulive.app";
+/// Se fija al compilar con `BUTAKE_LIVE_TEAM_ID`; sin él no se actualiza.
+const TEAM_ID: &str = match option_env!("BUTAKE_LIVE_TEAM_ID") {
+    Some(team) => team,
+    None => "",
+};
+
+/// ¿Está configurado el canal de actualizaciones (repo y equipo de firma)?
+pub fn enabled() -> bool {
+    !REPO.is_empty() && !TEAM_ID.is_empty() && cfg!(target_os = "macos")
+}
+const APP_NAME: &str = "ButakeLive.app";
 /// La app comprimida ocupa unos 10 MB: el límite sólo evita llenar la memoria.
 const MAX_DOWNLOAD: usize = 256 * 1024 * 1024;
 
@@ -128,6 +142,9 @@ struct GitHubAsset {
 
 /// La última versión publicada, si es más nueva que `current`.
 pub fn check(current: &Version) -> Result<Option<Release>> {
+    if !enabled() {
+        return Ok(None);
+    }
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let resp = http::request("GET", &url, &[("X-GitHub-Api-Version", "2022-11-28")], http::Body::None)
         .context(tr("No se pudo consultar la última versión", "Could not look up the latest version"))?;
@@ -143,7 +160,7 @@ fn newer_release(release: GitHubRelease, current: &Version) -> Result<Option<Rel
     if release.draft || release.prerelease || version <= *current {
         return Ok(None);
     }
-    let zip_name = format!("Midulive-{version}-macos-arm64.zip");
+    let zip_name = format!("ButakeLive-{version}-macos-arm64.zip");
     let asset = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
     let missing = || anyhow!(trf!("La versión {version} no trae {zip_name}", "Version {version} has no {zip_name}"));
     Ok(Some(Release {
@@ -219,7 +236,7 @@ pub fn note_sections(notes: &str) -> Vec<(String, Vec<String>)> {
     sections
 }
 
-/// La app que está abierta (`…/Midulive.app`), o `None` si no se ejecuta desde un
+/// La app que está abierta (`…/ButakeLive.app`), o `None` si no se ejecuta desde un
 /// bundle (`cargo run`).
 pub fn running_app() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -231,14 +248,14 @@ pub fn running_app() -> Option<PathBuf> {
 /// casos sólo queda descargarla a mano desde la página de la release.
 pub fn install_blocker(app: Option<&Path>) -> Option<&'static str> {
     let Some(app) = app else {
-        return Some(tr("Midulive no se está ejecutando desde su app.", "Midulive isn't running from its app."));
+        return Some(tr("Butake Live no se está ejecutando desde su app.", "Butake Live isn't running from its app."));
     };
     // macOS abre las apps que no se han movido de la carpeta de la descarga
     // desde una copia temporal de sólo lectura.
     if app.components().any(|c| c.as_os_str() == "AppTranslocation") {
         return Some(tr(
-            "Mueve Midulive a la carpeta Aplicaciones para poder actualizarla desde la app.",
-            "Move Midulive to the Applications folder to update it from the app.",
+            "Mueve Butake Live a la carpeta Aplicaciones para poder actualizarla desde la app.",
+            "Move Butake Live to the Applications folder to update it from the app.",
         ));
     }
     let parent = app.parent().unwrap_or(Path::new("/"));
@@ -257,13 +274,13 @@ fn staging_dir(app: &Path) -> PathBuf {
     use std::os::unix::fs::MetadataExt;
     let parent = app.parent().unwrap_or(Path::new("/"));
     let device = |path: &Path| std::fs::metadata(path).map(|m| m.dev()).ok();
-    if let Some(cache) = dirs::cache_dir().map(|dir| dir.join("Midulive/Update")) {
+    if let Some(cache) = dirs::cache_dir().map(|dir| dir.join("ButakeLive/Update")) {
         let _ = std::fs::create_dir_all(&cache);
         if device(&cache).is_some() && device(&cache) == device(parent) {
             return cache;
         }
     }
-    parent.join(".Midulive-update")
+    parent.join(".ButakeLive-update")
 }
 
 /// Descarga `release`, comprueba que es íntegra, nuestra y notarizada, y la deja
@@ -283,7 +300,7 @@ pub fn prepare(release: &Release, app: &Path, progress: &mut dyn FnMut(usize, Op
     let stage = staging_dir(app);
     clean(&stage);
     std::fs::create_dir_all(&stage)?;
-    let zip_path = stage.join("Midulive.zip");
+    let zip_path = stage.join("ButakeLive.zip");
     std::fs::write(&zip_path, &zip)?;
     let unzipped = stage.join("app");
     run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip_path).arg(&unzipped))
@@ -293,14 +310,14 @@ pub fn prepare(release: &Release, app: &Path, progress: &mut dyn FnMut(usize, Op
     ensure!(
         entries == [APP_NAME],
         "{}",
-        tr("El zip no contiene sólo Midulive.app", "The zip doesn't contain only Midulive.app")
+        tr("El zip no contiene sólo ButakeLive.app", "The zip doesn't contain only ButakeLive.app")
     );
     let new_app = unzipped.join(APP_NAME);
     verify(&new_app, &release.version)?;
     Ok(new_app)
 }
 
-/// Comprueba que `app` es Midulive `version`, firmada por nuestro equipo y
+/// Comprueba que `app` es Butake Live `version`, firmada por nuestro equipo y
 /// notarizada por Apple.
 fn verify(app: &Path, version: &Version) -> Result<()> {
     let plist = app.join("Contents/Info.plist");
@@ -317,7 +334,7 @@ fn verify(app: &Path, version: &Version) -> Result<()> {
          and certificate leaf[subject.OU] = \"{TEAM_ID}\""
     );
     run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict", "-R", &requirement]).arg(app))
-        .context(tr("La app descargada no está firmada por Midulive", "The downloaded app isn't signed by Midulive"))?;
+        .context(tr("La app descargada no está firmada por Butake Live", "The downloaded app isn't signed by Butake Live"))?;
     run(Command::new("/usr/sbin/spctl").args(["--assess", "--type", "execute"]).arg(app))
         .context(tr("Apple no ha notarizado la app descargada", "Apple hasn't notarized the downloaded app"))?;
     Ok(())
@@ -352,7 +369,7 @@ pub fn install_when_closed(new_app: &Path, app: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `midulive --finish-update <pid> <app nueva> <app>`: espera a que se cierre la
+/// `butake-live --finish-update <pid> <app nueva> <app>`: espera a que se cierre la
 /// app `pid`, intercambia las dos de una vez y abre la nueva. Si algo falla,
 /// abre la de antes y lo deja anotado para que lo cuente al abrirse.
 pub fn finish(args: &[String]) -> i32 {
@@ -373,7 +390,7 @@ pub fn finish(args: &[String]) -> i32 {
     let deadline = std::time::Instant::now() + WAIT_FOR_EXIT;
     while ::platform::process::is_alive(pid) {
         if std::time::Instant::now() > deadline {
-            log::warn!("Midulive no se ha cerrado: la actualización se descarta");
+            log::warn!("Butake Live no se ha cerrado: la actualización se descarta");
             clean(&stage);
             return 1;
         }
@@ -396,7 +413,7 @@ pub fn finish(args: &[String]) -> i32 {
     clean(&stage);
     // La app se vuelve a abrir con el mismo perfil y la misma carpeta de registro.
     let mut open = Command::new("/usr/bin/open");
-    for key in ["MIDULIVE_CONFIG_DIR", "MIDULIVE_LOG_DIR"] {
+    for key in ["BUTAKE_LIVE_CONFIG_DIR", "BUTAKE_LIVE_LOG_DIR"] {
         if let Some(value) = std::env::var_os(key) {
             let mut pair = std::ffi::OsString::from(format!("{key}="));
             pair.push(value);
@@ -413,7 +430,7 @@ pub fn finish(args: &[String]) -> i32 {
 }
 
 fn failure_marker() -> Option<PathBuf> {
-    Some(dirs::cache_dir()?.join("Midulive/update-failed.txt"))
+    Some(dirs::cache_dir()?.join("ButakeLive/update-failed.txt"))
 }
 
 /// Por qué falló la última instalación, si falló (sólo se cuenta una vez).
@@ -494,11 +511,11 @@ mod tests {
 
     #[test]
     fn picks_newer_releases_with_their_zip() {
-        let zip = ["Midulive-0.4.0-macos-arm64.zip", "Midulive-0.4.0-macos-arm64.zip.sha256"];
+        let zip = ["ButakeLive-0.4.0-macos-arm64.zip", "ButakeLive-0.4.0-macos-arm64.zip.sha256"];
         let release = newer_release(github("v0.4.0", &zip), &v("0.3.0")).unwrap().unwrap();
         assert_eq!(release.version, v("0.4.0"));
-        assert_eq!(release.zip_url, "https://example.com/Midulive-0.4.0-macos-arm64.zip");
-        assert_eq!(release.sha256_url, "https://example.com/Midulive-0.4.0-macos-arm64.zip.sha256");
+        assert_eq!(release.zip_url, "https://example.com/ButakeLive-0.4.0-macos-arm64.zip");
+        assert_eq!(release.sha256_url, "https://example.com/ButakeLive-0.4.0-macos-arm64.zip.sha256");
         assert_eq!(release.notes, "## New\n\n- something");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.4.0")).unwrap().is_none(), "la misma");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.5.0")).unwrap().is_none(), "una anterior");
@@ -510,10 +527,10 @@ mod tests {
 
     #[test]
     fn parses_the_github_answer() {
-        let json = r#"{"tag_name":"v0.3.0","html_url":"https://github.com/midudev/midulive/releases/tag/v0.3.0",
+        let json = r#"{"tag_name":"v0.3.0","html_url":"https://github.com/midudev/butake-live/releases/tag/v0.3.0",
             "draft":false,"prerelease":false,"body":null,"assets":[
-            {"name":"Midulive-0.3.0-macos-arm64.zip","browser_download_url":"https://x/z"},
-            {"name":"Midulive-0.3.0-macos-arm64.zip.sha256","browser_download_url":"https://x/s"}]}"#;
+            {"name":"ButakeLive-0.3.0-macos-arm64.zip","browser_download_url":"https://x/z"},
+            {"name":"ButakeLive-0.3.0-macos-arm64.zip.sha256","browser_download_url":"https://x/s"}]}"#;
         let release: GitHubRelease = serde_json::from_str(json).unwrap();
         assert_eq!(newer_release(release, &v("0.2.0")).unwrap().unwrap().notes, "");
     }
@@ -552,10 +569,10 @@ mod tests {
     #[test]
     fn knows_where_it_cannot_install() {
         assert!(install_blocker(None).is_some());
-        let translocated = Path::new("/private/var/folders/x/AppTranslocation/ABC/d/Midulive.app");
+        let translocated = Path::new("/private/var/folders/x/AppTranslocation/ABC/d/ButakeLive.app");
         assert!(install_blocker(Some(translocated)).is_some());
-        assert!(install_blocker(Some(Path::new("/System/Applications/Midulive.app"))).is_some());
-        let dir = std::env::temp_dir().join(format!("midulive-blocker-{}", std::process::id()));
+        assert!(install_blocker(Some(Path::new("/System/Applications/ButakeLive.app"))).is_some());
+        let dir = std::env::temp_dir().join(format!("butake-live-blocker-{}", std::process::id()));
         let app = dir.join(APP_NAME);
         std::fs::create_dir_all(&app).unwrap();
         assert_eq!(install_blocker(Some(&app)), None);
@@ -578,7 +595,7 @@ mod network_tests {
     #[ignore]
     fn downloads_and_verifies_the_latest_release() {
         let release = check(&v0()).unwrap().expect("hay versiones publicadas");
-        let dir = std::env::temp_dir().join(format!("midulive-update-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("butake-live-update-test-{}", std::process::id()));
         let app = dir.join(APP_NAME);
         std::fs::create_dir_all(&app).unwrap();
         let mut last = (0, None);

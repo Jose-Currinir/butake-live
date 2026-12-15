@@ -684,12 +684,12 @@ mod tests {
         assert!(!feed.moving && layers[0].fx.fade.is_none());
     }
 
-    /// `MIDULIVE_CHAT_PNG=/carpeta cargo test -- --ignored chat_feed_png`: guarda cada estilo para verlo
+    /// `BUTAKE_LIVE_CHAT_PNG=/carpeta cargo test -- --ignored chat_feed_png`: guarda cada estilo para verlo
     /// y mide lo que cuesta preparar la columna.
     #[test]
     #[ignore]
     fn chat_feed_png() {
-        let dir = std::env::var("MIDULIVE_CHAT_PNG").expect("MIDULIVE_CHAT_PNG");
+        let dir = std::env::var("BUTAKE_LIVE_CHAT_PNG").expect("BUTAKE_LIVE_CHAT_PNG");
         for (name, preset) in ChatFeed::PRESETS {
             let style = ChatFeed::default().with_preset(preset);
             let column = objc2::rc::autoreleasepool(|_| build(style.clone(), (538, 648), &[], false, None, Vec::new(), None));

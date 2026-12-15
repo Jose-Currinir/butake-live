@@ -27,7 +27,7 @@ pub fn drawer(handle: AnyWindowHandle) -> impl Fn(&mut TestAppContext) {
 /// Perfil aislado (`tag` separa el directorio de cada grupo de pruebas): nunca
 /// toca la configuración real ni abre dispositivos.
 pub fn test_config(tag: &str) -> Config {
-    let dir = std::env::temp_dir().join(format!("midulive-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("butake-live-{tag}-{}", std::process::id()));
     crate::config::use_test_dir(dir);
     let mut config = Config::default();
     config.audio.mic_enabled = false;

@@ -1,5 +1,5 @@
 [package]
-name = "midulive"
+name = "butake-live"
 version = "0.4.0"
 edition = "2024"
 license = "GPL-3.0-only"
@@ -27,7 +27,7 @@ objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
 objc2-foundation = "0.3"
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
 parking_lot = "0.13.0"
-platform = { package = "midulive-platform", path = "crates/platform" }
+platform = { package = "butake-live-platform", path = "crates/platform" }
 rustix = { version = "1", features = ["event", "fs"] }
 rustls = "0.23"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -40,7 +40,7 @@ webpki-roots = "1.0.12"
 members = ["crates/platform"]
 exclude = ["vendor"]
 
-# Parches locales del renderizador y la interfaz (ver vendor/*/MIDULIVE.md).
+# Parches locales del renderizador y la interfaz (ver vendor/*/BUTAKE_LIVE.md).
 [patch.crates-io]
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 gpui-pre = { path = "vendor/gpui-pre" }

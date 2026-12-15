@@ -1,9 +1,9 @@
-//! Ventana «Acerca de Midulive»: versión, copyright, licencia y enlaces.
+//! Ventana «Acerca de Butake Live»: versión, copyright, licencia y enlaces.
 //!
 //! Son los avisos legales que pide la GPL-3.0 a una app con interfaz (sección 0,
 //! «Appropriate Legal Notices»): el copyright, que no hay garantía, que se puede
 //! redistribuir con esa licencia y cómo leerla. Aquí va también la atribución que
-//! exigen los términos adicionales de `NOTICE.md` a quien parta de Midulive.
+//! exigen los términos adicionales de `NOTICE.md` a quien parta de Butake Live.
 
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -11,7 +11,12 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-const REPO: &str = "https://github.com/midudev/midulive";
+/// Código fuente de este fork (GPL-3.0 §6): `BUTAKE_LIVE_REPO` al compilar.
+const REPO: &str = match option_env!("BUTAKE_LIVE_REPO") {
+    Some(repo) => repo,
+    None => "midudev/midulive",
+};
+const UPSTREAM: &str = "https://github.com/midudev/midulive";
 
 pub fn open(window: &mut Window, cx: &mut App) {
     if window.has_active_dialog(cx) {
@@ -33,14 +38,16 @@ fn body(cx: &App) -> Div {
         .child(
             v_flex()
                 .items_center()
-                .child(div().text_lg().font_semibold().child("Midulive"))
+                .child(div().text_lg().font_semibold().child("Butake Live"))
                 .child(
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(trf!("Versión {} · por midudev", "Version {} · by midudev", env!("CARGO_PKG_VERSION"))),
+                        .child(trf!("Versión {}", "Version {}", env!("CARGO_PKG_VERSION"))),
                 ),
         )
+        // Atribución obligatoria (NOTICE.md, término 1).
+        .child(div().text_sm().child(format!("Based on Midulive by midudev ({UPSTREAM})")))
         .child(div().text_sm().child("Copyright © 2026 Miguel Ángel Durán (midudev)"))
         .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
             "Software libre: puedes redistribuirlo y modificarlo según la GNU General Public License versión 3, \
@@ -53,13 +60,13 @@ fn body(cx: &App) -> Div {
                 .gap_1()
                 .flex_wrap()
                 .justify_center()
-                .child(link("about-source", tr("Código fuente", "Source code"), REPO.into()))
-                .child(link("about-license", tr("Licencia", "License"), format!("{REPO}/blob/main/LICENSE")))
-                .child(link("about-notice", tr("Términos adicionales", "Additional terms"), format!("{REPO}/blob/main/NOTICE.md")))
+                .child(link("about-source", tr("Código fuente", "Source code"), format!("https://github.com/{REPO}")))
+                .child(link("about-license", tr("Licencia", "License"), format!("https://github.com/{REPO}/blob/main/LICENSE")))
+                .child(link("about-notice", tr("Términos adicionales", "Additional terms"), format!("https://github.com/{REPO}/blob/main/NOTICE.md")))
                 .child(link(
                     "about-third-party",
                     tr("Licencias de terceros", "Third-party licenses"),
-                    format!("{REPO}/blob/main/THIRD_PARTY_LICENSES.md"),
+                    format!("https://github.com/{REPO}/blob/main/THIRD_PARTY_LICENSES.md"),
                 )),
         )
 }

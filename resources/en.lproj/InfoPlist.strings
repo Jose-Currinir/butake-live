@@ -1,5 +1,5 @@
 /* macOS permission prompts, in English. */
-"NSCameraUsageDescription" = "Midulive uses the camera as a video source for your streams and recordings.";
-"NSMicrophoneUsageDescription" = "Midulive uses the microphone as an audio source for your streams and recordings.";
-"NSScreenCaptureUsageDescription" = "Midulive captures the screens and windows you add as sources.";
-"NSAudioCaptureUsageDescription" = "Midulive captures system audio to include it in your streams.";
+"NSCameraUsageDescription" = "Butake Live uses the camera as a video source for your streams and recordings.";
+"NSMicrophoneUsageDescription" = "Butake Live uses the microphone as an audio source for your streams and recordings.";
+"NSScreenCaptureUsageDescription" = "Butake Live captures the screens and windows you add as sources.";
+"NSAudioCaptureUsageDescription" = "Butake Live captures system audio to include it in your streams.";

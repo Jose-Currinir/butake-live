@@ -952,7 +952,7 @@ fn update_button_follows_the_updater(cx: &mut TestAppContext) {
     assert!(shown(cx), "con versión nueva");
     for phase in [
         Phase::Downloading(0.42),
-        Phase::Ready(std::path::PathBuf::from("/tmp/Midulive.app")),
+        Phase::Ready(std::path::PathBuf::from("/tmp/ButakeLive.app")),
         Phase::Installing,
         Phase::Failed("sin red".into()),
     ] {
@@ -977,7 +977,7 @@ fn whats_new_lists_every_version(cx: &mut TestAppContext) {
     let (handle, main) = open(cx);
     let change = |version: &str, date: Option<&str>, sections: Vec<(&str, Vec<&str>)>| Changes {
         version: Version::parse(version).unwrap(),
-        page: format!("https://github.com/midudev/midulive/releases/tag/v{version}"),
+        page: format!("https://github.com/midudev/butake-live/releases/tag/v{version}"),
         date: date.map(str::to_string),
         sections: sections
             .into_iter()

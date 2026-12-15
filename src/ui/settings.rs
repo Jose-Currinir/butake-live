@@ -190,7 +190,7 @@ impl Render for SettingsNav {
                     .on_click(move |_, _, cx| view.update(cx, |this, cx| this.set_tab(ix, cx)))
             }))
             .child(div().flex_1())
-            .child(div().px_2().text_xs().text_color(theme.muted_foreground).child(concat!("Midulive ", env!("CARGO_PKG_VERSION"))))
+            .child(div().px_2().text_xs().text_color(theme.muted_foreground).child(concat!("Butake Live ", env!("CARGO_PKG_VERSION"))))
     }
 }
 
@@ -623,9 +623,9 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                 .child(Switch::new(("enhanced", ix)).small().checked(dest.enhanced).on_change(set_twitch(&main, id, TwitchOption::Enhanced))),
         )
         .child(hint(tr(
-            "Midulive codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
+            "Butake Live codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
              tus espectadores eligen calidad sin depender de la transcodificación de Twitch.",
-            "Midulive encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
+            "Butake Live encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
              together: your viewers pick a quality without relying on Twitch transcoding.",
         )))
         .when(dest.enhanced, |el| {
@@ -1254,8 +1254,8 @@ impl SettingsView {
                 [row(
                     tr("Audio del sistema", "System audio"),
                     Some(tr(
-                        "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
-                        "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
+                        "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Butake Live se excluye.",
+                        "Captures what plays on the Mac (needs the screen recording permission). Butake Live's own audio is left out.",
                     )),
                     Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.audio.system_enabled = *on;
@@ -1508,8 +1508,8 @@ impl SettingsView {
                         el.child(
                             notice(
                                 tr(
-                                    "Falta el permiso de Accesibilidad: actívalo para Midulive en Ajustes del Sistema.",
-                                    "Accessibility permission missing: turn it on for Midulive in System Settings.",
+                                    "Falta el permiso de Accesibilidad: actívalo para Butake Live en Ajustes del Sistema.",
+                                    "Accessibility permission missing: turn it on for Butake Live in System Settings.",
                                 ),
                                 cx,
                             )

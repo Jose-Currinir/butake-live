@@ -1,14 +1,14 @@
 #!/bin/sh
 # Compila, firma y empaqueta la versión de Cargo.toml para publicarla:
 #
-#   dist/Midulive-X.Y.Z-macos-arm64.zip         la app
-#   dist/Midulive-X.Y.Z-macos-arm64.zip.sha256  su suma
+#   dist/ButakeLive-X.Y.Z-macos-arm64.zip         la app
+#   dist/ButakeLive-X.Y.Z-macos-arm64.zip.sha256  su suma
 #   dist/release-notes.md                       novedades desde la versión anterior
 #
 # Lo usa scripts/release.sh (también con --dry-run). Todo ocurre en este Mac.
 #
 # Firma: con un certificado «Developer ID Application» en el llavero y credenciales de
-# notarytool en el perfil del llavero MIDULIVE_NOTARY_PROFILE (por defecto «midulive»,
+# notarytool en el perfil del llavero BUTAKE_LIVE_NOTARY_PROFILE (por defecto «butake-live»,
 # guardado con `xcrun notarytool store-credentials`), la app se firma con hardened
 # runtime, se notariza y se grapa: abre sin avisos en cualquier Mac. Si falta algo, se
 # queda con la firma de bundle.sh y release.sh no la publica.
@@ -16,20 +16,20 @@ set -eu
 cd "$(dirname "$0")/.."
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-APP=dist/Midulive.app
-ZIP="dist/Midulive-$VERSION-macos-arm64.zip"
+APP=dist/ButakeLive.app
+ZIP="dist/ButakeLive-$VERSION-macos-arm64.zip"
 NOTES=dist/release-notes.md
 
 # Sin Client ID de Twitch la app publicada no podría iniciar sesión en Twitch.
-if [ -z "${MIDULIVE_TWITCH_CLIENT_ID:-}" ] && ! grep -Eq '^MIDULIVE_TWITCH_CLIENT_ID=.+' .env.local 2>/dev/null; then
-	echo "Error: falta MIDULIVE_TWITCH_CLIENT_ID (en el entorno o en .env.local)" >&2
+if [ -z "${BUTAKE_LIVE_TWITCH_CLIENT_ID:-}" ] && ! grep -Eq '^BUTAKE_LIVE_TWITCH_CLIENT_ID=.+' .env.local 2>/dev/null; then
+	echo "Error: falta BUTAKE_LIVE_TWITCH_CLIENT_ID (en el entorno o en .env.local)" >&2
 	exit 1
 fi
 
 ./scripts/bundle.sh --no-install
 
 DEVID=$(security find-identity -v -p codesigning | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Developer ID Application.*/\1/p' | head -1)
-PROFILE=${MIDULIVE_NOTARY_PROFILE:-midulive}
+PROFILE=${BUTAKE_LIVE_NOTARY_PROFILE:-butake-live}
 rm -f "$ZIP" "$ZIP.sha256"
 if [ -n "$DEVID" ] && xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1; then
 	codesign --force --options runtime --timestamp --sign "$DEVID" --entitlements resources/entitlements.plist "$APP"
@@ -74,7 +74,7 @@ section() {
 section feat "New"
 section fix "Fixes"
 section perf "Performance"
-printf '## Install\n\nUnzip and move **Midulive** to Applications, or install it with Homebrew:\n\n```sh\nbrew install --cask midudev/tap/midulive\n```\n\nRequires macOS 14 or later on Apple Silicon.\n' >> "$NOTES"
+printf '## Install\n\nUnzip and move **Butake Live** to Applications, or install it with Homebrew:\n\n```sh\nbrew install --cask <tu-tap>/butake-live\n```\n\nRequires macOS 14 or later on Apple Silicon.\n' >> "$NOTES"
 
 echo "Paquete: $ZIP"
 echo "Notas: $NOTES"

@@ -44,7 +44,7 @@ impl MouseButtonHook {
         let on_press: Box<dyn Fn(i64) + Send> = Box::new(on_press);
         let (b, l) = (buttons.clone(), learning.clone());
         let spawned = std::thread::Builder::new()
-            .name("midulive-mouse".into())
+            .name("butake-live-mouse".into())
             .spawn(move || run(State { buttons: b, learning: l, on_press, port: OnceCell::new() }));
         if let Err(e) = spawned {
             log::warn!("No se pudo crear el hilo del ratón: {e}");
@@ -158,7 +158,7 @@ unsafe extern "C-unwind" fn tap_callback(
     })
 }
 
-/// Midulive tiene el permiso de Accesibilidad que necesita el event tap.
+/// Butake Live tiene el permiso de Accesibilidad que necesita el event tap.
 pub fn has_permission() -> bool {
     CGPreflightPostEventAccess()
 }
@@ -167,7 +167,7 @@ pub fn has_permission() -> bool {
 pub const PERMISSION_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
 /// Pide el permiso de Accesibilidad. macOS sólo muestra su aviso la primera
-/// vez, pero así Midulive sale en la lista del panel aunque se quitara de ella.
+/// vez, pero así Butake Live sale en la lista del panel aunque se quitara de ella.
 pub fn request_permission() {
     CGRequestPostEventAccess();
 }

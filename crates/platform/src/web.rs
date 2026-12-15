@@ -26,7 +26,7 @@ define_class!(
     // SAFETY: NSObject no tiene requisitos de subclase; sólo se usa en el hilo principal.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "MiduliveWebNavDelegate"]
+    #[name = "Butake LiveWebNavDelegate"]
     #[ivars = NavIvars]
     struct NavDelegate;
 

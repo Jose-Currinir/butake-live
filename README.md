@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/icon.png" width="128" height="128" alt="Midulive icon">
+  <img src="docs/icon.png" width="128" height="128" alt="Butake Live icon">
 </p>
 
-<h1 align="center">Midulive</h1>
+<h1 align="center">Butake Live</h1>
 
 <p align="center">
   <b>Go live everywhere at once. Native on macOS, light on your Mac.</b><br>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/midudev/midulive/releases/latest"><b>Download for macOS</b></a>
+  <a href="https://github.com/midudev/butake-live/releases/latest"><b>Download for macOS</b></a>
   &nbsp;·&nbsp;
   <a href="docs/GUIDE.md">Guide</a>
   &nbsp;·&nbsp;
@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="Midulive with a horizontal and a vertical canvas, streaming to YouTube, Twitch, Kick and TikTok">
+  <img src="docs/screenshot.png" alt="Butake Live with a horizontal and a vertical canvas, streaming to YouTube, Twitch, Kick and TikTok">
 </p>
 
 ## Features
@@ -30,14 +30,14 @@
 - **Camera background removal** without a green screen, on the Neural Engine.
 - **Recording** to MP4 straight from the stream, no second encode. The file stays playable even if your Mac loses power.
 - **Built for long streams**: adaptive bitrate when your upload struggles, and cameras, mics and captures that recover by themselves.
-- **Updates itself**: when a new version is out, an **Update** button shows up in the title bar. One click downloads it, checks it's signed and notarized, and restarts Midulive on it, showing what's new since the version you had. Never in the middle of a stream.
+- **Updates itself**: when a new version is out, an **Update** button shows up in the title bar. One click downloads it, checks it's signed and notarized, and restarts Butake Live on it, showing what's new since the version you had. Never in the middle of a stream.
 - In **English and Spanish**.
 
 ## Light by design
 
-Midulive vs OBS Studio, streaming the same scene (4K screen, 4K camera, microphone and a web overlay):
+Butake Live vs OBS Studio, streaming the same scene (4K screen, 4K camera, microphone and a web overlay):
 
-|                    | Midulive     | OBS Studio 33 | Midulive uses |
+|                    | Butake Live     | OBS Studio 33 | Butake Live uses |
 | ------------------ | ------------ | ------------- | ------------- |
 | CPU (one core)     | **27 %**     | 37 %          | 27 % less     |
 | Memory             | **659 MB**   | 1,579 MB      | 58 % less     |
@@ -53,13 +53,13 @@ Video never touches the CPU: capture, compositing (Metal), preview and hardware 
 With [Homebrew](https://brew.sh):
 
 ```sh
-brew install --cask midudev/tap/midulive
+brew install --cask <tu-tap>/butake-live
 ```
 
 Or by hand:
 
-1. Download the latest `Midulive-…-macos-arm64.zip` from [Releases](https://github.com/midudev/midulive/releases/latest).
-2. Unzip it and move **Midulive** to Applications.
+1. Download the latest `Butake Live-…-macos-arm64.zip` from [Releases](https://github.com/midudev/butake-live/releases/latest).
+2. Unzip it and move **Butake Live** to Applications.
 3. Open it, add your stream keys in **Settings → Stream** (`⌘,`) and hold **Start Streaming**.
 
 Requires macOS 14 or later on Apple Silicon.
@@ -67,7 +67,7 @@ Requires macOS 14 or later on Apple Silicon.
 ## Build from source
 
 ```sh
-git clone https://github.com/midudev/midulive && cd midulive
+git clone https://github.com/midudev/butake-live && cd butake-live
 cargo run --release
 ```
 
@@ -75,11 +75,11 @@ Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: 
 
 ## Thanks
 
-To [OBS Studio](https://obsproject.com) and everyone who has built it over the years. For more than a decade they have made live streaming free and open for everyone, and their work is the bar every streaming app is measured against. Midulive is an independent project that shares no code with OBS Studio, but it owes a lot to the path they opened. Thank you.
+To [OBS Studio](https://obsproject.com) and everyone who has built it over the years. For more than a decade they have made live streaming free and open for everyone, and their work is the bar every streaming app is measured against. Butake Live is an independent project that shares no code with OBS Studio, but it owes a lot to the path they opened. Thank you.
 
 ## License
 
-Midulive is free software under the [GNU GPL v3](LICENSE), with two [additional terms](NOTICE.md):
+Butake Live is free software under the [GNU GPL v3](LICENSE), with two [additional terms](NOTICE.md):
 
 - **Credit**: anything built from Midulive must say *"Based on Midulive by midudev"* in its About window.
 - **Name and icon**: forks need their own name and icon. See [TRADEMARKS.md](TRADEMARKS.md).

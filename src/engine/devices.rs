@@ -22,20 +22,20 @@ use std::time::{Duration, Instant};
 
 // ---------- Receptor de muestras (vídeo y audio) ----------
 
-/// `MIDULIVE_DEBUG_CAPTURE`: traza cada muestra. Se lee una vez (consultar el
+/// `BUTAKE_LIVE_DEBUG_CAPTURE`: traza cada muestra. Se lee una vez (consultar el
 /// entorno en cada frame toma un cerrojo global y reserva memoria).
 fn debug_capture() -> bool {
     static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("MIDULIVE_DEBUG_CAPTURE").is_some());
+        std::sync::LazyLock::new(|| std::env::var_os("BUTAKE_LIVE_DEBUG_CAPTURE").is_some());
     *ON
 }
 
-/// Fallos simulados para probar la recuperación en vivo (`MIDULIVE_FAULTS`,
+/// Fallos simulados para probar la recuperación en vivo (`BUTAKE_LIVE_FAULTS`,
 /// p. ej. `screen-stop=15,camera-stall=20,mic-stall=25`: segundos desde que
 /// arranca cada captura). Cada fallo ocurre una sola vez por proceso.
 fn fault_after(name: &str) -> Option<Duration> {
     static FAULTS: std::sync::LazyLock<Vec<(String, u64)>> = std::sync::LazyLock::new(|| {
-        std::env::var("MIDULIVE_FAULTS").unwrap_or_default().split(',')
+        std::env::var("BUTAKE_LIVE_FAULTS").unwrap_or_default().split(',')
             .filter_map(|f| f.split_once('=')).filter_map(|(k, v)| Some((k.trim().to_string(), v.trim().parse().ok()?)))
             .collect()
     });
@@ -547,7 +547,7 @@ impl ScreenCapture {
         // reiniciado), se vuelve a abrir igual: si no, la imagen se quedaría
         // congelada y el audio del sistema mudo el resto del directo.
         let spawned = std::thread::Builder::new()
-            .name("midulive-capture".into())
+            .name("butake-live-capture".into())
             .spawn(move || {
                 let mut warned = false;
                 let mut asked = false;
@@ -794,7 +794,7 @@ impl AvCapture {
             let (seen, settled, paused) = (seen2.clone(), settled2.clone(), paused2.clone());
             let (device_id, slot, audio, active) = (device_id.clone(), slot.clone(), audio.clone(), active.clone());
             // startRunning bloquea: fuera del hilo que llama.
-            platform::process::spawn_detached("midulive-av-capture", move || {
+            platform::process::spawn_detached("butake-live-av-capture", move || {
                 if cancelled.load(Ordering::Relaxed) {
                     return;
                 }
@@ -925,7 +925,7 @@ impl Drop for AvCapture {
             // stopRunning bloquea; se hace en segundo plano (tras una posible
             // reanudación en curso, para que no quede encendida).
             let switching = self.switching.clone();
-            platform::process::spawn_detached("midulive-av-stop", move || {
+            platform::process::spawn_detached("butake-live-av-stop", move || {
                 let _switching = switching.lock();
                 running.stop();
             });

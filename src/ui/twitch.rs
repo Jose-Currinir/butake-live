@@ -198,7 +198,7 @@ impl Twitch {
         self.on_chat_event(ChatEvent::Notice("viewer se ha suscrito con Prime".into()), cx);
         self.on_chat_event(ChatEvent::Clear(Some("troll".into())), cx);
         self.channel = Some(api::ChannelInfo {
-            title: "Programando Midulive".into(),
+            title: "Programando Butake Live".into(),
             game_id: "1469308723".into(),
             game_name: "Software and Game Development".into(),
             broadcaster_language: "es".into(),
@@ -231,7 +231,7 @@ impl Twitch {
         if !fresh {
             self.revalidate(true, cx);
         }
-        // Espectadores: sólo se preguntan mientras Midulive emite.
+        // Espectadores: sólo se preguntan mientras Butake Live emite.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(VIEWERS_EVERY).await;
@@ -314,7 +314,7 @@ impl Twitch {
     pub fn begin_login(&mut self, cx: &mut Context<Self>) {
         let Some(client_id) = twitch::client_id() else {
             self.login = Login::Failed(
-                tr("Falta el Client ID de Twitch (MIDULIVE_TWITCH_CLIENT_ID).", "Twitch Client ID missing (MIDULIVE_TWITCH_CLIENT_ID).")
+                tr("Falta el Client ID de Twitch (BUTAKE_LIVE_TWITCH_CLIENT_ID).", "Twitch Client ID missing (BUTAKE_LIVE_TWITCH_CLIENT_ID).")
                     .into(),
             );
             cx.notify();
@@ -904,9 +904,9 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
             .text_color(muted)
             .child(tr(
                 "Para iniciar sesión con Twitch hace falta el Client ID de una aplicación registrada en \
-                 dev.twitch.tv/console (tipo de cliente «Público»), en MIDULIVE_TWITCH_CLIENT_ID o, al compilar, en .env.local.",
+                 dev.twitch.tv/console (tipo de cliente «Público»), en BUTAKE_LIVE_TWITCH_CLIENT_ID o, al compilar, en .env.local.",
                 "Signing in with Twitch requires the Client ID of an app registered at \
-                 dev.twitch.tv/console (client type “Public”), in MIDULIVE_TWITCH_CLIENT_ID or, at build time, in .env.local.",
+                 dev.twitch.tv/console (client type “Public”), in BUTAKE_LIVE_TWITCH_CLIENT_ID or, at build time, in .env.local.",
             ))
             .into_any_element();
     }
@@ -985,7 +985,7 @@ pub fn settings_block(twitch: &Entity<Twitch>, main: &Entity<MainView>, cx: &App
         Login::Waiting { user_code, uri } => {
             let (code, uri) = (user_code.clone(), uri.clone());
             let message =
-                tr("Autoriza Midulive en la pestaña que se ha abierto en tu navegador.", "Authorize Midulive in the tab that opened in your browser.");
+                tr("Autoriza Butake Live en la pestaña que se ha abierto en tu navegador.", "Authorize Butake Live in the tab that opened in your browser.");
             accounts::waiting_box(message, cx)
                 .child(
                     h_flex()

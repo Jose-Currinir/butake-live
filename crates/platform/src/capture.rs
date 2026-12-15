@@ -55,7 +55,7 @@ pub struct SinkIvars {
 define_class!(
     // SAFETY: NSObject no tiene requisitos de subclase y no se implementa Drop.
     #[unsafe(super(NSObject))]
-    #[name = "MiduliveSampleSink"]
+    #[name = "Butake LiveSampleSink"]
     #[ivars = SinkIvars]
     struct SampleSink;
 
@@ -443,7 +443,7 @@ impl ScreenStream {
                 let sink = SampleSink::new(handler, None, false);
                 let delegate: &ProtocolObject<dyn SCStreamDelegate> = ProtocolObject::from_ref(&*sink);
                 let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, Some(delegate));
-                let queue = DispatchQueue::new("dev.midu.midulive.capture", None);
+                let queue = DispatchQueue::new("cl.butake.live.capture", None);
                 let output: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*sink);
                 if let Err(e) =
                     stream.addStreamOutput_type_sampleHandlerQueue_error(output, SCStreamOutputType::Screen, Some(&queue))
@@ -755,7 +755,7 @@ impl CaptureSession {
                     lock_camera_format(&device, height, fps);
                 }
                 let sink = SampleSink::new(handler, Some(Weak::from_retained(&session)), video);
-                let queue = DispatchQueue::new("dev.midu.midulive.avcapture", None);
+                let queue = DispatchQueue::new("cl.butake.live.avcapture", None);
                 let data_output = if video {
                     let output = AVCaptureVideoDataOutput::new();
                     let supported = output.availableVideoCVPixelFormatTypes();
@@ -998,7 +998,7 @@ impl Drop for CaptureSession {
             queue: self.queue.clone(),
         };
         // Soltada desde una muestra, se cierra en otro hilo.
-        crate::outside_callback(&IN_CALLBACK, "midulive-capture-teardown", move || teardown.run());
+        crate::outside_callback(&IN_CALLBACK, "butake-live-capture-teardown", move || teardown.run());
     }
 }
 

@@ -1,9 +1,9 @@
 [package]
-name = "midulive-platform"
+name = "butake-live-platform"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "Capa segura sobre los frameworks de macOS que usa Midulive (todo el FFI `unsafe` vive aquí)."
+description = "Capa segura sobre los frameworks de macOS que usa Butake Live (todo el FFI `unsafe` vive aquí)."
 publish = false
 
 [lib]

@@ -204,6 +204,6 @@ impl Drop for CompressionSession {
         };
         // Soltada desde un callback de VideoToolbox, drenar aquí esperaría a ese
         // mismo callback: se cierra en otro hilo cuando termine.
-        crate::outside_callback(&IN_CALLBACK, "midulive-vt-teardown", move || teardown.run());
+        crate::outside_callback(&IN_CALLBACK, "butake-live-vt-teardown", move || teardown.run());
     }
 }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Publica una versión nueva de Midulive desde este Mac. La firma y la notarización
+# Publica una versión nueva de Butake Live desde este Mac. La firma y la notarización
 # se hacen aquí: el certificado y la clave de notarización no salen del llavero.
 #
 #   ./scripts/release.sh 0.2.0      compila, firma, notariza y publica la versión 0.2.0
@@ -8,11 +8,11 @@
 # Hace el commit «chore(release): v0.2.0», empaqueta la app con scripts/package.sh,
 # sube el commit con la etiqueta v0.2.0 y crea la release de GitHub con el zip, su
 # SHA-256 y las notas de los commits desde la versión anterior. Por último apunta el
-# cask de Homebrew (midudev/homebrew-tap) a la versión nueva. Si algo falla antes de
+# cask de Homebrew (${BUTAKE_LIVE_TAP_REPO:?define BUTAKE_LIVE_TAP_REPO}) a la versión nueva. Si algo falla antes de
 # subir nada, deshace el commit.
 #
 # Necesita el certificado «Developer ID Application» en el llavero, credenciales de
-# notarytool en el perfil MIDULIVE_NOTARY_PROFILE (por defecto «midulive»; ver
+# notarytool en el perfil BUTAKE_LIVE_NOTARY_PROFILE (por defecto «butake-live»; ver
 # docs/DEVELOPMENT.md) y `gh` con la sesión iniciada y permiso de escritura en el tap.
 set -eu
 cd "$(dirname "$0")/.."
@@ -26,8 +26,8 @@ esac
 VERSION=$1
 echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "versión no válida: $VERSION"
 TAG="v$VERSION"
-TAP_REPO=midudev/homebrew-tap
-export MIDULIVE_NOTARY_PROFILE="${MIDULIVE_NOTARY_PROFILE:-midulive}"
+TAP_REPO=${BUTAKE_LIVE_TAP_REPO:?define BUTAKE_LIVE_TAP_REPO}
+export BUTAKE_LIVE_NOTARY_PROFILE="${BUTAKE_LIVE_NOTARY_PROFILE:-butake-live}"
 
 [ -z "$(git status --porcelain)" ] || die "hay cambios sin commit"
 [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || die "las releases salen de main"
@@ -39,8 +39,8 @@ gh auth status >/dev/null 2>&1 || die "gh no tiene la sesión iniciada (gh auth 
 	die "gh no puede escribir en $TAP_REPO (el tap de Homebrew)"
 security find-identity -v -p codesigning | grep -q '"Developer ID Application' ||
 	die "falta el certificado «Developer ID Application» en el llavero"
-xcrun notarytool history --keychain-profile "$MIDULIVE_NOTARY_PROFILE" >/dev/null 2>&1 ||
-	die "notarytool no tiene credenciales válidas en el perfil «$MIDULIVE_NOTARY_PROFILE»"
+xcrun notarytool history --keychain-profile "$BUTAKE_LIVE_NOTARY_PROFILE" >/dev/null 2>&1 ||
+	die "notarytool no tiene credenciales válidas en el perfil «$BUTAKE_LIVE_NOTARY_PROFILE»"
 
 CURRENT=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 if [ "$VERSION" != "$CURRENT" ]; then
@@ -68,30 +68,30 @@ trap 'status=$?; [ "$status" = 0 ] || undo' EXIT
 trap 'exit 130' INT TERM
 
 ./scripts/package.sh
-xcrun stapler validate dist/Midulive.app >/dev/null || die "la app no ha salido notarizada"
+xcrun stapler validate dist/ButakeLive.app >/dev/null || die "la app no ha salido notarizada"
 
-ZIP="dist/Midulive-$VERSION-macos-arm64.zip"
+ZIP="dist/ButakeLive-$VERSION-macos-arm64.zip"
 NOTES=dist/release-notes.md
 git tag "$TAG"
 git push --quiet --atomic origin main "refs/tags/$TAG"
 trap - EXIT INT TERM
 
-gh release create "$TAG" "$ZIP" "$ZIP.sha256" --verify-tag --title "Midulive $VERSION" --notes-file "$NOTES" ||
+gh release create "$TAG" "$ZIP" "$ZIP.sha256" --verify-tag --title "Butake Live $VERSION" --notes-file "$NOTES" ||
 	die "$TAG ya está subida, pero la release no se ha creado. Reinténtalo con:
-  gh release create $TAG $ZIP $ZIP.sha256 --verify-tag --title 'Midulive $VERSION' --notes-file $NOTES"
+  gh release create $TAG $ZIP $ZIP.sha256 --verify-tag --title 'Butake Live $VERSION' --notes-file $NOTES"
 
-# El cask de Homebrew (brew install --cask midudev/tap/midulive) apunta a la versión
+# El cask de Homebrew (brew install --cask <tu-tap>/butake-live) apunta a la versión
 # nueva: `brew upgrade` la instala desde el zip que se acaba de subir.
 SHA256=$(cut -d' ' -f1 "$ZIP.sha256")
 update_tap() {
 	tap=$(mktemp -d) &&
 		gh repo clone "$TAP_REPO" "$tap" -- --quiet --depth 1 &&
 		sed -i '' -e "s/^  version \".*\"/  version \"$VERSION\"/" \
-			-e "s/^  sha256 \".*\"/  sha256 \"$SHA256\"/" "$tap/Casks/midulive.rb" &&
-		git -C "$tap" commit --quiet -am "midulive $VERSION" &&
+			-e "s/^  sha256 \".*\"/  sha256 \"$SHA256\"/" "$tap/Casks/butake-live.rb" &&
+		git -C "$tap" commit --quiet -am "butake-live $VERSION" &&
 		git -C "$tap" push --quiet &&
 		rm -rf "$tap"
 }
 update_tap || die "la release $TAG está publicada, pero el cask de Homebrew no se ha actualizado.
-Pon version \"$VERSION\" y sha256 \"$SHA256\" en Casks/midulive.rb de $TAP_REPO"
+Pon version \"$VERSION\" y sha256 \"$SHA256\" en Casks/butake-live.rb de $TAP_REPO"
 echo "Publicada $TAG; el cask de Homebrew ya apunta a ella."
