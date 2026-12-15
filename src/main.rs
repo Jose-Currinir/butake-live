@@ -6,9 +6,9 @@
 #![forbid(unsafe_code)]
 // En Windows, sin consola en las versiones de release (sí en debug, para ver el registro).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-// Mientras el motor de Windows es un esqueleto, los módulos comunes (RTMP,
-// grabación, Enhanced Broadcasting…) compilan pero nadie los llama todavía.
-// Quitar en cuanto `engine/windows/core.rs` emita (ver docs/WINDOWS.md).
+// En Windows aún no se usan Twitch Enhanced Broadcasting, el recorte de fondo,
+// los vídeos ni las transiciones: compilan, pero nadie los llama. Quitar
+// cuando lleguen (ver docs/WINDOWS.md).
 #![cfg_attr(windows, allow(dead_code))]
 
 #[macro_use]

@@ -6,12 +6,15 @@
 //! (Metal, ScreenCaptureKit, VideoToolbox) y la de Windows en `windows/`.
 
 // Comunes.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod annexb;
 pub mod audio;
 pub mod capture;
 pub mod device_list;
 pub mod enhanced;
 pub mod flv;
 pub mod gpu;
+pub mod hub;
 pub mod keyframe;
 pub mod sys;
 pub mod output;

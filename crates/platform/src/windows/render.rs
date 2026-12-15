@@ -16,8 +16,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
     D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING,
     D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11PixelShader, ID3D11RasterizerState, ID3D11SamplerState,
-    ID3D11Texture2D, ID3D11VertexShader,
+    ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::{PCSTR, s};
 
 const SHADER: &str = r#"
@@ -58,6 +59,20 @@ float4 ps(V i) : SV_Target {
         }
     }
     return float4(c.rgb, c.a * a);
+}
+
+// NV12 BT.709 de rango limitado. El plano UV se dibuja a la mitad de tamaño:
+// muestrear con filtro lineal en su centro promedia los 2×2 píxeles de origen.
+float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+float ps_y(V i) : SV_Target {
+    return 16.0 / 255.0 + luma(tex.Sample(smp, i.uv).rgb) * 219.0 / 255.0;
+}
+
+float2 ps_uv(V i) : SV_Target {
+    float3 c = tex.Sample(smp, i.uv).rgb;
+    float y = luma(c);
+    return 128.0 / 255.0 + float2((c.b - y) / 1.8556, (c.r - y) / 1.5748) * 224.0 / 255.0;
 }
 "#;
 
@@ -116,6 +131,44 @@ pub struct Renderer {
     sampler: ID3D11SamplerState,
     /// Textura de lectura reutilizada para `read` (tamaño y formato).
     staging: Option<(u32, u32, Format, ID3D11Texture2D)>,
+    ps_y: ID3D11PixelShader,
+    ps_uv: ID3D11PixelShader,
+    /// Planos NV12 (destino y lectura) del último tamaño convertido.
+    nv12: Option<Nv12Planes>,
+}
+
+struct Nv12Planes {
+    width: u32,
+    height: u32,
+    y: (ID3D11Texture2D, ID3D11Texture2D),
+    uv: (ID3D11Texture2D, ID3D11Texture2D),
+}
+
+fn plane(width: u32, height: u32, format: DXGI_FORMAT) -> windows::core::Result<(ID3D11Texture2D, ID3D11Texture2D)> {
+    let device = d3d::device().ok_or_else(windows::core::Error::empty)?;
+    let mut desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    // SAFETY: descripciones válidas; salidas locales.
+    unsafe {
+        let (mut target, mut staging) = (None, None);
+        device.device.CreateTexture2D(&desc, None, Some(&mut target))?;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        device.device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let missing = windows::core::Error::empty;
+        Ok((target.ok_or_else(missing)?, staging.ok_or_else(missing)?))
+    }
 }
 
 // SAFETY: objetos del dispositivo compartido, con protección multihilo; el
@@ -156,6 +209,8 @@ impl Renderer {
         let device = d3d::device().ok_or("sin Direct3D 11")?;
         let vs_code = compile(s!("vs"), s!("vs_4_0"))?;
         let ps_code = compile(s!("ps"), s!("ps_4_0"))?;
+        let ps_y_code = compile(s!("ps_y"), s!("ps_4_0"))?;
+        let ps_uv_code = compile(s!("ps_uv"), s!("ps_4_0"))?;
         let create = || -> windows::core::Result<Renderer> {
             // SAFETY: descripciones válidas y salidas locales del dispositivo compartido.
             unsafe {
@@ -163,6 +218,9 @@ impl Renderer {
                 let (mut vs, mut ps) = (None, None);
                 d.CreateVertexShader(&vs_code, None, Some(&mut vs))?;
                 d.CreatePixelShader(&ps_code, None, Some(&mut ps))?;
+                let (mut ps_y, mut ps_uv) = (None, None);
+                d.CreatePixelShader(&ps_y_code, None, Some(&mut ps_y))?;
+                d.CreatePixelShader(&ps_uv_code, None, Some(&mut ps_uv))?;
                 let mut constants = None;
                 let desc = D3D11_BUFFER_DESC {
                     ByteWidth: std::mem::size_of::<Constants>() as u32,
@@ -213,6 +271,9 @@ impl Renderer {
                     raster: raster.ok_or_else(missing)?,
                     sampler: sampler.ok_or_else(missing)?,
                     staging: None,
+                    ps_y: ps_y.ok_or_else(missing)?,
+                    ps_uv: ps_uv.ok_or_else(missing)?,
+                    nv12: None,
                 })
             }
         };
@@ -318,6 +379,84 @@ impl Renderer {
                 std::ptr::copy_nonoverlapping(src.add(y * mapped.RowPitch as usize), out.as_mut_ptr().add(y * row), row);
             }
             device.context.Unmap(staging, 0);
+        }
+        true
+    }
+
+    /// Convierte `image` a NV12 (BT.709, rango limitado) en la GPU y lo deja en
+    /// `out`: el plano Y (`width * height` bytes) y luego el UV entrelazado
+    /// (`width * height / 2`). Ancho y alto tienen que ser pares.
+    pub fn to_nv12(&mut self, image: &PixelBuffer, out: &mut Vec<u8>) -> bool {
+        let Some(device) = d3d::device() else { return false };
+        let (w, h) = (image.width() & !1, image.height() & !1);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        if self.nv12.as_ref().is_none_or(|p| (p.width, p.height) != (w, h)) {
+            let planes = plane(w, h, DXGI_FORMAT_R8_UNORM).and_then(|y| Ok((y, plane(w / 2, h / 2, DXGI_FORMAT_R8G8_UNORM)?)));
+            match planes {
+                Ok((y, uv)) => self.nv12 = Some(Nv12Planes { width: w, height: h, y, uv }),
+                Err(_) => return false,
+            }
+        }
+        let Some(planes) = &self.nv12 else { return false };
+        out.resize(w as usize * h as usize * 3 / 2, 0);
+        let constants = Constants {
+            dst: [-1.0, 1.0, 1.0, -1.0],
+            uv: [0.0, 0.0, w as f32 / image.width() as f32, h as f32 / image.height() as f32],
+            color: [0.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        };
+        // SAFETY: objetos del dispositivo compartido; el búfer de constantes se
+        // escribe entre Map y Unmap; cada plano se lee entre Map y Unmap, fila a
+        // fila con su `RowPitch`, dentro de `out` (tamaño comprobado arriba).
+        unsafe {
+            let (d, ctx) = (&device.device, &device.context);
+            let mut srv = None;
+            if d.CreateShaderResourceView(image.texture(), None, Some(&mut srv)).is_err() {
+                return false;
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            if ctx.Map(&self.constants, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_err() {
+                return false;
+            }
+            mapped.pData.cast::<Constants>().write_unaligned(constants);
+            ctx.Unmap(&self.constants, 0);
+            ctx.OMSetBlendState(None, None, u32::MAX);
+            ctx.RSSetState(&self.raster);
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            for (texture, shader, (pw, ph)) in [(&planes.y.0, &self.ps_y, (w, h)), (&planes.uv.0, &self.ps_uv, (w / 2, h / 2))] {
+                let mut rtv = None;
+                if d.CreateRenderTargetView(texture, None, Some(&mut rtv)).is_err() {
+                    return false;
+                }
+                ctx.OMSetRenderTargets(Some(&[rtv]), None);
+                ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: pw as f32, Height: ph as f32, MaxDepth: 1.0, ..Default::default() }]));
+                ctx.PSSetShader(shader, None);
+                ctx.PSSetShaderResources(0, Some(&[srv.clone()]));
+                ctx.Draw(4, 0);
+            }
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.OMSetRenderTargets(None, None);
+            let mut offset = 0usize;
+            for ((texture, staging), rows, row) in [(&planes.y, h, w as usize), (&planes.uv, h / 2, w as usize)] {
+                ctx.CopyResource(staging, texture);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                if ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_err() {
+                    return false;
+                }
+                let src = mapped.pData.cast::<u8>();
+                for y in 0..rows as usize {
+                    std::ptr::copy_nonoverlapping(src.add(y * mapped.RowPitch as usize), out.as_mut_ptr().add(offset + y * row), row);
+                }
+                ctx.Unmap(staging, 0);
+                offset += rows as usize * row;
+            }
         }
         true
     }

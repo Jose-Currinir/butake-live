@@ -28,10 +28,10 @@ El objetivo del fork es **llevarlo a Windows** sin perder lo que funciona en mac
 | Codificador de audio | ✅ (AudioToolbox) | ✅ (Media Foundation; por probar) |
 | Captura de pantalla, ventana y cámara | ✅ | ✅ (Graphics.Capture y Media Foundation; por probar, aún no se ve sin compositor) |
 | Compositor y preview | ✅ (Metal) | 🟡 (Direct3D 11: pantallas, ventanas, cámaras y colores; por probar) |
-| Codificador de vídeo | ✅ (VideoToolbox) | ⏳ (Media Foundation) |
-| Emitir y grabar | ✅ | ⏳ |
+| Codificador de vídeo | ✅ (VideoToolbox) | ✅ (Media Foundation H.264, GPU o software; por probar) |
+| Emitir y grabar | ✅ | ✅ (RTMP multidestino y MP4; por probar) |
 
-En Windows, por ahora, «Emitir» y «Grabar» muestran un aviso: todavía no hay motor de vídeo. El plan, paso a paso, está en [docs/WINDOWS.md](docs/WINDOWS.md).
+En Windows ya se puede emitir y grabar, pero todavía no se ha probado en un equipo real; faltan algunas fuentes (imágenes, textos, vídeos, páginas web) y Twitch Enhanced Broadcasting. El plan, paso a paso, está en [docs/WINDOWS.md](docs/WINDOWS.md).
 
 ## Compilar
 
@@ -74,7 +74,7 @@ Fork de Midulive 0.4.0 (commit `577a8e7`, 14-12-2026), modificado desde el 15-12
 - El actualizador queda desactivado si no se configura (antes apuntaba a las versiones y al certificado de midudev).
 - `crates/platform` es ahora la frontera entre sistemas: mismos módulos en macOS y Windows.
 - El motor separa lo común (RTMP, FLV, MP4, mezcla de audio, Enhanced Broadcasting, estadísticas) de lo propio de cada sistema.
-- En Windows: micrófono y audio del sistema con WASAPI y AAC con Media Foundation; pantallas y ventanas con Windows.Graphics.Capture y cámaras con Media Foundation, sobre un dispositivo Direct3D 11 compartido; compositor Direct3D 11 con preview; atajos con Ctrl, registros en `%LOCALAPPDATA%\ButakeLive\Logs`, icono y datos de versión en el `.exe`, sin ventana de consola en release.
+- En Windows: micrófono y audio del sistema con WASAPI y AAC con Media Foundation; pantallas y ventanas con Windows.Graphics.Capture y cámaras con Media Foundation, sobre un dispositivo Direct3D 11 compartido; compositor Direct3D 11 con preview; codificador H.264 de Media Foundation y emisión y grabación con los módulos comunes; atajos con Ctrl, registros en `%LOCALAPPDATA%\ButakeLive\Logs`, icono y datos de versión en el `.exe`, sin ventana de consola en release.
 
 ## Licencia
 

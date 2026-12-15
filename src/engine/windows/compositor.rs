@@ -5,8 +5,7 @@
 //! Estado: pantallas, ventanas, cámaras y colores, con posición, recorte,
 //! opacidad, esquinas redondeadas, círculo y borde, y el preview de cada
 //! lienzo. Falta (TODO(windows)): imágenes (WIC), textos y cuenta atrás
-//! (DirectWrite), chat y alertas, sombras, recorte de fondo, transiciones y la
-//! conversión a NV12 BT.709 para el codificador.
+//! (DirectWrite), chat y alertas, sombras, recorte de fondo y transiciones.
 
 use crate::config::{Countdown, Mask, Scene, SourceKind, contain};
 use platform::cv::{BufferPool, Format, PixelBuffer};
@@ -125,6 +124,11 @@ impl Compositor {
         let target = pool_for(&mut self.program, (size.0.max(2), size.1.max(2)))?;
         self.renderer.render(&target, 0x000000, &quads(scene, frame_for));
         Some(target)
+    }
+
+    /// `program` en NV12 (BT.709, rango limitado) para el codificador.
+    pub fn nv12(&mut self, program: &PixelBuffer, out: &mut Vec<u8>) -> bool {
+        self.renderer.to_nv12(program, out)
     }
 
     /// Escala `program` al tamaño del preview y lo lee a la memoria.

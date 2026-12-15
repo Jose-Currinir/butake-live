@@ -5,25 +5,36 @@
 //! captura el micrófono y el audio del sistema (WASAPI) hacia el `Mixer`
 //! común; abre las pantallas, ventanas y cámaras de la escena (sus imágenes
 //! llegan a un `FrameSlot` por captura, como en macOS), y un hilo compone cada
-//! lienzo con Direct3D 11 para el preview mientras la ventana lo pinta.
-//! Todavía no codifica vídeo ni emite: `start_stream` y `start_record` fallan
-//! con un mensaje claro.
+//! lienzo con Direct3D 11 para el preview y, al emitir o grabar, para el
+//! codificador H.264 de Media Foundation. Los paquetes van a los módulos
+//! comunes (`hub`, `output`, `rtmp`, `recorder`), como en macOS.
 //!
-//! Lo que falta, en orden (ver `docs/WINDOWS.md`):
+//! Diferencias con macOS: sin Twitch Enhanced Broadcasting (esos destinos van
+//! por RTMP normal), sin HEVC y sin recrear el codificador si falla.
+//!
+//! Lo que falta (ver `docs/WINDOWS.md`):
 //! 1. Vídeos (Media Foundation) y páginas web (WebView2) como fuentes.
-//! 2. Compositor D3D11 (`engine/windows/compositor.rs`) y preview.
-//! 3. Codificador Media Foundation (`engine/windows/video_encoder.rs`) y AAC (`platform::aac`).
-//! 4. Unir todo con los módulos comunes (`output`, `rtmp`, `recorder`, `enhanced`),
-//!    que ya compilan y no cambian.
+//! 2. Lo que falta del compositor (imágenes, textos, chat, transiciones).
+//! 3. Bitrate dinámico, Twitch Enhanced Broadcasting y HEVC.
 
-use super::audio::Mixer;
+use super::audio::{Mixer, SAMPLE_RATE};
+use super::flv::{self, StreamInfo};
+use super::gpu::EncoderStatus;
+use super::hub::{AudioFanout, Hub};
+use super::output::{BroadcastOptions, Broadcaster, OutputWorkers};
+use super::recorder::Recorder;
+use super::stats::DestStats;
+use super::video_encoder::{KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use super::capture::{CaptureKey, FrameSlot};
 use super::compositor::{Compositor, PreviewImage};
 use super::devices::{AudioSession, VideoSession};
 use super::stats::{FrameHealth, Levels, Stats};
 use super::sys::PixelBuffer;
 use platform::capture::AudioSource;
-use crate::config::{AudioSettings, Canvas, Config, Destination, Scene, SourceKind, TransitionSettings, VideoSettings};
+use crate::config::{
+    AudioSettings, Canvas, Config, Destination, EncoderKind, H264Profile, RateControl, Scene, SourceKind,
+    TransitionSettings, VideoSettings,
+};
 use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
@@ -63,6 +74,72 @@ struct Inner {
     preview_canvases: Mutex<Vec<Canvas>>,
     previews: Mutex<[Option<Arc<PreviewImage>>; 2]>,
     stop: std::sync::atomic::AtomicBool,
+    session: Mutex<Option<Session>>,
+    /// Lo que codifica el hilo del compositor: se publica al cambiar la sesión.
+    encoding: Mutex<Option<Arc<Encoding>>>,
+    output_workers: OutputWorkers,
+    stream_started: Mutex<Option<Instant>>,
+    record_started: Mutex<Option<Instant>>,
+    record_path: Mutex<Option<PathBuf>>,
+    record_error: Mutex<Option<Arc<Mutex<Option<String>>>>>,
+}
+
+/// Codificador y reparto de un lienzo.
+struct Pipeline {
+    encoder: Arc<VideoEncoder>,
+    kind: EncoderKind,
+    hub: Arc<Hub>,
+    info: StreamInfo,
+}
+
+impl Pipeline {
+    fn open(cfg: &VideoEncoderConfig, audio_kbps: u32) -> Result<Self> {
+        let info = StreamInfo {
+            width: cfg.width & !1,
+            height: cfg.height & !1,
+            fps: cfg.fps,
+            video_kbps: cfg.bitrate_kbps,
+            audio_kbps,
+            hevc: false,
+        };
+        let hub = Arc::new(Hub::default());
+        hub.push(&flv::metadata_packet(&info));
+        let sink_hub = hub.clone();
+        let encoder = Arc::new(VideoEncoder::new(cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
+        Ok(Self { encoder, kind: cfg.kind, hub, info })
+    }
+
+    fn requester(&self) -> KeyframeRequester {
+        let weak = Arc::downgrade(&self.encoder);
+        Arc::new(move |_, need| {
+            if let Some(encoder) = weak.upgrade() {
+                encoder.request(need);
+            }
+        })
+    }
+}
+
+/// Emisión y grabación en curso: un codificador por lienzo y el audio común.
+struct Session {
+    /// Por lienzo: [principal, vertical].
+    pipelines: [Option<Pipeline>; 2],
+    /// Codificador propio de la grabación cuando su calidad no es la del directo.
+    recording: Option<Pipeline>,
+    audio: Arc<AudioFanout>,
+    started: Instant,
+}
+
+impl Session {
+    fn all(&self) -> impl Iterator<Item = &Pipeline> {
+        self.pipelines.iter().flatten().chain(self.recording.iter())
+    }
+}
+
+/// Instantánea para el hilo del compositor: qué codificar y desde cuándo.
+struct Encoding {
+    started: Instant,
+    /// Lienzo y codificador; el principal puede tener dos (directo y grabación).
+    targets: Vec<(Canvas, Arc<VideoEncoder>)>,
 }
 
 /// Hilo del compositor: compone los lienzos a la vista a los fps del vídeo
@@ -78,16 +155,22 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                 break;
             }
             let video = inner.video.lock().clone();
-            let fps = if video.eco_preview { video.fps.min(30) } else { video.fps }.clamp(1, 120);
+            let encoding = inner.encoding.lock().clone();
+            let fps = if video.eco_preview && encoding.is_none() { video.fps.min(30) } else { video.fps }.clamp(1, 120);
             let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
             let started = Instant::now();
             let visible = super::sys::now_ns().saturating_sub(inner.preview_seen_ns.load(Ordering::Relaxed)) < PREVIEW_STALE_NS;
-            if !visible {
+            if !visible && encoding.is_none() {
                 drop(inner);
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            let canvases = inner.preview_canvases.lock().clone();
+            let mut canvases = if visible { inner.preview_canvases.lock().clone() } else { Vec::new() };
+            for (canvas, _) in encoding.iter().flat_map(|e| &e.targets) {
+                if !canvases.contains(canvas) {
+                    canvases.push(*canvas);
+                }
+            }
             let vertical = *inner.vertical.lock();
             let scene = inner.scene.lock().clone();
             let slots: HashMap<CaptureKey, Arc<FrameSlot>> =
@@ -107,11 +190,27 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                 let view = scene.for_canvas(canvas);
                 let frame_for = |kind: &SourceKind| CaptureKey::for_source(kind).and_then(|key| slots.get(&key)?.get());
                 let Some(program) = compositor.render_program(&view, size, frame_for) else { continue };
-                seq += 1;
-                let preview = compositor.render_preview(&program, preview_sizes[ix(canvas)], seq);
-                inner.previews.lock()[ix(canvas)] = preview.map(Arc::new);
+                if let Some(encoding) = &encoding {
+                    let encoders: Vec<&Arc<VideoEncoder>> =
+                        encoding.targets.iter().filter(|(c, _)| *c == canvas).map(|(_, e)| e).collect();
+                    let mut nv12 = Vec::new();
+                    if !encoders.is_empty() && compositor.nv12(&program, &mut nv12) {
+                        let pts_ms = started.saturating_duration_since(encoding.started).as_millis() as u64;
+                        let duration_ms = (1000 / u64::from(fps)).max(1);
+                        for encoder in encoders {
+                            encoder.encode_nv12(nv12.clone(), pts_ms, duration_ms);
+                        }
+                    }
+                }
+                if visible && inner.preview_canvases.lock().contains(&canvas) {
+                    seq += 1;
+                    let preview = compositor.render_preview(&program, preview_sizes[ix(canvas)], seq);
+                    inner.previews.lock()[ix(canvas)] = preview.map(Arc::new);
+                }
             }
-            let _ = inner.preview_tx.try_send(());
+            if visible {
+                let _ = inner.preview_tx.try_send(());
+            }
             drop(inner);
             if compositors.iter().all(Option::is_none) {
                 // Sin Direct3D: no reintentar a todo ritmo.
@@ -194,12 +293,6 @@ pub struct Engine {
     inner: Arc<Inner>,
 }
 
-fn not_yet() -> anyhow::Error {
-    anyhow::anyhow!(tr(
-        "Emitir y grabar todavía no están disponibles en Windows: falta el motor de vídeo (ver docs/WINDOWS.md).",
-        "Streaming and recording aren't available on Windows yet: the video engine is missing (see docs/WINDOWS.md).",
-    ))
-}
 
 impl Engine {
     pub fn new(config: &Config) -> (Self, async_channel::Receiver<()>) {
@@ -221,9 +314,16 @@ impl Engine {
             preview_canvases: Mutex::new(vec![Canvas::Main]),
             previews: Mutex::new([None, None]),
             stop: std::sync::atomic::AtomicBool::new(false),
+            session: Mutex::new(None),
+            encoding: Mutex::new(None),
+            output_workers: OutputWorkers::default(),
+            stream_started: Mutex::new(None),
+            record_started: Mutex::new(None),
+            record_path: Mutex::new(None),
+            record_error: Mutex::new(None),
         });
         spawn_compositor(Arc::downgrade(&inner));
-        log::warn!("Motor de Windows incompleto: captura y preview sí; codificación y emisión todavía no");
+        log::info!("Motor de Windows: Direct3D 11, Media Foundation y WASAPI");
         let engine = Self { inner };
         engine.apply_audio(&config.audio);
         engine.sync_captures();
@@ -479,35 +579,345 @@ impl Engine {
     // ----- emisión y grabación -----
 
     pub fn is_streaming(&self) -> bool {
-        false
+        self.inner.stream_started.lock().is_some()
     }
 
     pub fn is_recording(&self) -> bool {
-        false
+        self.inner.record_started.lock().is_some()
     }
 
-    pub fn start_stream(&self, _config: &Config) -> Result<()> {
-        Err(not_yet())
+    /// La sesión de codificación (con el audio), creándola si hace falta.
+    fn ensure_session<'a>(&self, guard: &'a mut Option<Session>, config: &Config) -> Result<&'a mut Session> {
+        if guard.is_none() {
+            let audio = Arc::new(AudioFanout::default());
+            let sink = audio.clone();
+            let started = self.inner.mixer.start_encoding(config.output.audio_bitrate_kbps, Box::new(move |pkt| sink.push(pkt)))?;
+            *guard = Some(Session { pipelines: [None, None], recording: None, audio, started });
+        }
+        Ok(guard.as_mut().expect("sesión creada"))
     }
 
-    pub fn add_destination(&self, _dest: &Destination, _config: &Config) -> Result<()> {
-        Err(not_yet())
+    /// Publica para el hilo del compositor qué codificar.
+    fn publish_encoding(&self, session: Option<&Session>) {
+        *self.inner.encoding.lock() = session.map(|s| {
+            let mut targets: Vec<(Canvas, Arc<VideoEncoder>)> = Vec::new();
+            for (i, pipeline) in s.pipelines.iter().enumerate() {
+                if let Some(p) = pipeline {
+                    targets.push((if i == 0 { Canvas::Main } else { Canvas::Vertical }, p.encoder.clone()));
+                }
+            }
+            if let Some(p) = &s.recording {
+                targets.push((Canvas::Main, p.encoder.clone()));
+            }
+            Arc::new(Encoding { started: s.started, targets })
+        });
     }
 
-    pub fn remove_destination(&self, _id: u64) {}
+    fn install(&self, config: &Config, pipeline: Pipeline, slot: impl FnOnce(&mut Session) -> &mut Option<Pipeline>) -> Result<()> {
+        let mut guard = self.inner.session.lock();
+        let session = self.ensure_session(&mut guard, config)?;
+        session.audio.add(&pipeline.hub);
+        *slot(session) = Some(pipeline);
+        self.publish_encoding(Some(session));
+        Ok(())
+    }
+
+    fn encoder_config(&self, canvas: Canvas, config: &Config) -> VideoEncoderConfig {
+        let video = self.inner.video.lock().clone();
+        let (width, height) = match canvas {
+            Canvas::Main => (video.width, video.height),
+            Canvas::Vertical => (config.vertical.width, config.vertical.height),
+        };
+        let out = &config.output;
+        VideoEncoderConfig {
+            width,
+            height,
+            fps: video.fps,
+            bitrate_kbps: config.stream_bitrate(canvas),
+            keyframe_sec: out.keyframe_interval_sec,
+            kind: out.encoder,
+            profile: out.profile,
+            rate_control: out.rate_control,
+            real_time: true,
+        }
+    }
+
+    /// Codificador y reparto de `canvas`, creándolos si hace falta.
+    fn ensure_pipeline(&self, canvas: Canvas, config: &Config) -> Result<Arc<Hub>> {
+        if let Some(p) = self.inner.session.lock().as_ref().and_then(|s| s.pipelines[ix(canvas)].as_ref()) {
+            return Ok(p.hub.clone());
+        }
+        if canvas == Canvas::Vertical {
+            self.set_vertical(Some((config.vertical.width, config.vertical.height)));
+        }
+        // Abrir el codificador tarda: fuera del cerrojo de la sesión.
+        let pipeline = Pipeline::open(&self.encoder_config(canvas, config), config.output.audio_bitrate_kbps)?;
+        let hub = pipeline.hub.clone();
+        self.install(config, pipeline, |s| &mut s.pipelines[ix(canvas)])?;
+        Ok(hub)
+    }
+
+    /// El codificador de la grabación: el del directo del lienzo principal, o
+    /// uno propio si la calidad de grabación pide otro bitrate.
+    fn ensure_recording_pipeline(&self, config: &Config) -> Result<(Arc<Hub>, StreamInfo, KeyframeRequester)> {
+        let video = self.inner.video.lock().clone();
+        let Some(video_kbps) = config.output.record_quality.bitrate_kbps(video.width, video.height, video.fps) else {
+            let hub = self.ensure_pipeline(Canvas::Main, config)?;
+            let guard = self.inner.session.lock();
+            let pipeline = guard.as_ref().and_then(|s| s.pipelines[0].as_ref());
+            let Some(pipeline) = pipeline else { bail!(tr("No hay sesión de codificación", "No encoding session")) };
+            return Ok((hub, pipeline.info, pipeline.requester()));
+        };
+        if let Some(p) = self.inner.session.lock().as_ref().and_then(|s| s.recording.as_ref()) {
+            return Ok((p.hub.clone(), p.info, p.requester()));
+        }
+        let cfg = VideoEncoderConfig {
+            bitrate_kbps: video_kbps,
+            profile: H264Profile::High,
+            rate_control: RateControl::Abr,
+            real_time: false,
+            kind: if config.output.record_codec.encoder_kind() == EncoderKind::H264Software {
+                EncoderKind::H264Software
+            } else {
+                EncoderKind::H264Hardware
+            },
+            ..self.encoder_config(Canvas::Main, config)
+        };
+        let pipeline = Pipeline::open(&cfg, config.output.audio_bitrate_kbps)?;
+        let opened = (pipeline.hub.clone(), pipeline.info, pipeline.requester());
+        self.install(config, pipeline, |s| &mut s.recording)?;
+        Ok(opened)
+    }
+
+    /// Suelta los codificadores que ya no emiten ni graban (y la sesión si no queda ninguno).
+    fn end_idle_pipelines(&self) {
+        let mut guard = self.inner.session.lock();
+        let Some(session) = guard.as_mut() else { return };
+        for slot in session.pipelines.iter_mut().chain(std::iter::once(&mut session.recording)) {
+            if slot.as_ref().is_some_and(|p| p.hub.idle())
+                && let Some(pipeline) = slot.take()
+            {
+                session.audio.remove(&pipeline.hub);
+            }
+        }
+        if session.all().next().is_none() {
+            self.inner.mixer.stop_encoding();
+            *guard = None;
+        }
+        self.publish_encoding(guard.as_ref());
+    }
+
+    /// Codifica el audio también a la frecuencia que pide cada destino.
+    fn ensure_audio_rates(&self, destinations: &[Destination], config: &Config) -> Result<()> {
+        for rate in destinations.iter().map(|d| d.platform.audio_rate()).filter(|r| *r != SAMPLE_RATE) {
+            let Some(audio) = self.inner.session.lock().as_ref().map(|s| s.audio.clone()) else { return Ok(()) };
+            self.inner.mixer.add_rate(rate, config.output.audio_bitrate_kbps, Box::new(move |pkt| audio.push(pkt)))?;
+        }
+        Ok(())
+    }
+
+    fn broadcast_options(config: &Config) -> BroadcastOptions {
+        BroadcastOptions {
+            hevc: false,
+            auto_reconnect: config.output.auto_reconnect,
+            max_reconnect_attempts: None,
+            video_tracks: 1,
+        }
+    }
+
+    fn requester(&self, canvas: Canvas) -> KeyframeRequester {
+        let encoder = self.inner.session.lock().as_ref().and_then(|s| s.pipelines[ix(canvas)].as_ref().map(Pipeline::requester));
+        encoder.unwrap_or_else(|| Arc::new(|_, _| {}))
+    }
+
+    fn hub(&self, canvas: Canvas) -> Option<Arc<Hub>> {
+        self.inner.session.lock().as_ref()?.pipelines[ix(canvas)].as_ref().map(|p| p.hub.clone())
+    }
+
+    pub fn start_stream(&self, config: &Config) -> Result<()> {
+        if self.is_streaming() {
+            return Ok(());
+        }
+        let destinations: Vec<Destination> =
+            config.destinations.iter().filter(|d| d.enabled && d.is_configured()).map(Destination::for_stream).collect();
+        if destinations.is_empty() {
+            bail!(tr(
+                "No hay destinos activos con servidor y clave. Configúralos en Ajustes → Emisión.",
+                "No active destinations with a server and stream key. Set them up in Settings → Stream.",
+            ));
+        }
+        for dest in &destinations {
+            super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
+        }
+        let groups: Vec<(Canvas, Vec<Destination>)> = Canvas::ALL
+            .into_iter()
+            .map(|canvas| (canvas, destinations.iter().filter(|d| config.dest_canvas(d) == canvas).cloned().collect::<Vec<_>>()))
+            .filter(|(_, dests)| !dests.is_empty())
+            .collect();
+        let mut hubs = Vec::with_capacity(groups.len());
+        for (canvas, _) in &groups {
+            match self.ensure_pipeline(*canvas, config) {
+                Ok(hub) => hubs.push(hub),
+                Err(e) => {
+                    self.end_idle_pipelines();
+                    return Err(e);
+                }
+            }
+        }
+        if let Err(e) = self.ensure_audio_rates(&destinations, config) {
+            self.end_idle_pipelines();
+            return Err(e);
+        }
+        for ((canvas, dests), hub) in groups.iter().zip(hubs) {
+            let headers = hub.headers.lock().clone();
+            let broadcaster = Broadcaster::start(
+                self.inner.output_workers.clone(),
+                dests,
+                Self::broadcast_options(config),
+                headers,
+                self.requester(*canvas),
+            );
+            *hub.broadcaster.write() = Some(broadcaster);
+            hub.sync_headers();
+        }
+        *self.inner.stream_started.lock() = Some(Instant::now());
+        let video = self.inner.video.lock().clone();
+        let names: Vec<&str> = destinations.iter().map(|d| d.name.as_str()).collect();
+        log::info!(
+            "Emisión iniciada: {} · {}×{}@{} · {} {} kbps · audio {} kbps",
+            names.join(", "), video.width, video.height, video.fps,
+            config.output.encoder.label(), config.output.video_bitrate_kbps, config.output.audio_bitrate_kbps,
+        );
+        Ok(())
+    }
+
+    pub fn add_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
+        if !self.is_streaming() {
+            return Ok(());
+        }
+        if !dest.is_configured() {
+            bail!("{}", crate::trf!("{}: falta el servidor o la clave", "{}: missing server or stream key", dest.name));
+        }
+        let dest = dest.for_stream();
+        super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
+        let canvas = config.dest_canvas(&dest);
+        let hub = self.ensure_pipeline(canvas, config)?;
+        self.ensure_audio_rates(std::slice::from_ref(&dest), config)?;
+        let requester = self.requester(canvas);
+        let mut broadcaster = hub.broadcaster.write();
+        match broadcaster.as_mut() {
+            Some(b) => b.add(&dest),
+            None => {
+                let headers = hub.headers.lock().clone();
+                *broadcaster = Some(Broadcaster::start(
+                    self.inner.output_workers.clone(),
+                    std::slice::from_ref(&dest),
+                    Self::broadcast_options(config),
+                    headers,
+                    requester,
+                ));
+                drop(broadcaster);
+                hub.sync_headers();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn remove_destination(&self, id: u64) {
+        let mut emptied = false;
+        for canvas in Canvas::ALL {
+            let Some(hub) = self.hub(canvas) else { continue };
+            let mut slot = hub.broadcaster.write();
+            if let Some(b) = slot.as_mut()
+                && b.remove(id)
+                && b.is_empty()
+            {
+                if let Some(b) = slot.take() {
+                    b.stop();
+                }
+                emptied = true;
+            }
+        }
+        if emptied {
+            self.end_idle_pipelines();
+        }
+    }
 
     pub fn resync_stream(&self) -> bool {
-        false
+        let guard = self.inner.session.lock();
+        let Some(session) = guard.as_ref() else { return false };
+        let now = Instant::now();
+        let cutoff = now.saturating_duration_since(session.started).as_millis() as u32;
+        let mut requested = false;
+        for pipeline in session.pipelines.iter().flatten() {
+            if let Some(b) = pipeline.hub.broadcaster.read().as_ref() {
+                requested |= b.resync(cutoff);
+            }
+        }
+        if requested {
+            self.inner.mixer.resync(now);
+        }
+        requested
     }
 
-    pub fn stop_stream(&self) {}
+    pub fn stop_stream(&self) {
+        for canvas in Canvas::ALL {
+            if let Some(hub) = self.hub(canvas)
+                && let Some(b) = hub.broadcaster.write().take()
+            {
+                b.stop();
+            }
+        }
+        if let Some(started) = self.inner.stream_started.lock().take() {
+            log::info!("Emisión detenida tras {} s", started.elapsed().as_secs());
+        }
+        self.end_idle_pipelines();
+    }
 
-    pub fn start_record(&self, _config: &Config) -> Result<PathBuf> {
-        bail!(not_yet())
+    /// Graba el lienzo principal en MP4.
+    pub fn start_record(&self, config: &Config) -> Result<PathBuf> {
+        if let Some(path) = self.inner.record_path.lock().clone().filter(|_| self.is_recording()) {
+            return Ok(path);
+        }
+        let (hub, info, requester) = self.ensure_recording_pipeline(config)?;
+        let headers = hub.headers.lock().clone();
+        match Recorder::start(&config.output.record_dir, info, headers, requester.clone(), &self.inner.output_workers) {
+            Ok(recorder) => {
+                let path = recorder.path.clone();
+                *self.inner.record_error.lock() = Some(recorder.error.clone());
+                *hub.recorder.write() = Some(recorder);
+                hub.sync_headers();
+                requester(None, KeyframeNeed::Now);
+                *self.inner.record_started.lock() = Some(Instant::now());
+                *self.inner.record_path.lock() = Some(path.clone());
+                log::info!("Grabación iniciada: {}", path.display());
+                Ok(path)
+            }
+            Err(e) => {
+                self.end_idle_pipelines();
+                Err(e)
+            }
+        }
     }
 
     pub fn stop_record(&self) -> Option<PathBuf> {
-        None
+        let hubs: Vec<Arc<Hub>> = self
+            .inner
+            .session
+            .lock()
+            .as_ref()
+            .map(|s| s.recording.iter().chain(s.pipelines[0].iter()).map(|p| p.hub.clone()).collect())
+            .unwrap_or_default();
+        let mut path = None;
+        for hub in hubs {
+            if let Some(r) = hub.recorder.write().take() {
+                // Al soltarlo se cierra su canal: el hilo drena la cola y cierra el MP4.
+                path = Some(r.path);
+            }
+        }
+        *self.inner.record_started.lock() = None;
+        self.end_idle_pipelines();
+        path
     }
 
     pub fn levels(&self) -> Levels {
@@ -523,16 +933,71 @@ impl Engine {
     }
 
     pub fn stats(&self) -> Stats {
-        Stats {
-            cpu_percent: 0.0,
+        let stream_started = *self.inner.stream_started.lock();
+        let record_started = *self.inner.record_started.lock();
+        let mut stats = Stats {
+            streaming: stream_started.is_some(),
+            recording: record_started.is_some(),
+            stream_secs: stream_started.map_or(0, |t| t.elapsed().as_secs()),
+            record_secs: record_started.map_or(0, |t| t.elapsed().as_secs()),
             mem_mb: platform::process::phys_footprint().map_or(0.0, |b| b as f32 / 1_048_576.0),
+            render_fps: self.inner.video.lock().fps as f32,
             ..Stats::default()
+        };
+        if let Some(session) = self.inner.session.lock().as_ref() {
+            for (i, slot) in session.pipelines.iter().enumerate() {
+                let Some(pipeline) = slot else { continue };
+                let canvas = if i == 0 { Canvas::Main } else { Canvas::Vertical };
+                stats.frames_encoded += pipeline.encoder.frames_encoded();
+                stats.frames_failed += pipeline.encoder.frames_failed();
+                stats.encoders.push(EncoderStatus {
+                    canvas,
+                    kind: pipeline.kind,
+                    hardware: pipeline.encoder.hardware(),
+                    detail: Some(pipeline.encoder.name().to_owned()),
+                });
+                if let Some(b) = pipeline.hub.broadcaster.read().as_ref() {
+                    for status in b.statuses() {
+                        let kbps = status.kbps.load(Ordering::Relaxed);
+                        stats.total_kbps += kbps;
+                        stats.dests.push(DestStats {
+                            id: status.id,
+                            state: Some(status.state()),
+                            kbps,
+                            dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
+                            total_frames: status.total_frames.load(Ordering::Relaxed),
+                        });
+                    }
+                }
+                if let Some(r) = pipeline.hub.recorder.read().as_ref() {
+                    stats.record_bytes = r.bytes.load(Ordering::Relaxed);
+                }
+            }
+            if let Some(recording) = &session.recording {
+                stats.frames_encoded += recording.encoder.frames_encoded();
+                stats.frames_failed += recording.encoder.frames_failed();
+                stats.encoders.push(EncoderStatus {
+                    canvas: Canvas::Main,
+                    kind: recording.kind,
+                    hardware: recording.encoder.hardware(),
+                    detail: Some(tr("Grabación", "Recording").to_owned()),
+                });
+                if let Some(r) = recording.hub.recorder.read().as_ref() {
+                    stats.record_bytes = r.bytes.load(Ordering::Relaxed);
+                }
+            }
         }
+        stats.record_error = self.inner.record_error.lock().as_ref().and_then(|e| e.lock().clone());
+        stats
     }
 
-    pub fn wait_for_outputs(&self) {}
+    pub fn wait_for_outputs(&self) {
+        self.inner.output_workers.wait();
+    }
 
     pub fn shutdown(&self) {
+        self.stop_stream();
+        self.stop_record();
         self.inner.stop.store(true, Ordering::Relaxed);
         self.inner.captures.lock().clear();
         let mut sessions = self.inner.audio_sessions.lock();
