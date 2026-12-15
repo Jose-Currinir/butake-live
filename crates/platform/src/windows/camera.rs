@@ -1,0 +1,290 @@
+//! Cámaras con Media Foundation (el equivalente de AVCaptureSession).
+//!
+//! Se abre la cámara con un `IMFSourceReader` que convierte a RGB32 (BGRX) con
+//! el procesador de vídeo de Media Foundation, y un hilo propio lee los frames
+//! y los sube a una textura del dispositivo D3D11 compartido.
+
+use super::cv::{BufferPool, Format, PixelBuffer};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+use windows::Win32::Media::MediaFoundation::{
+    IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFCreateAttributes, MFCreateMediaType,
+    MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video, MFVideoFormat_RGB32,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::core::{GUID, Interface, PWSTR};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Camera {
+    /// Enlace simbólico del dispositivo: estable mientras siga conectado al mismo puerto.
+    pub id: String,
+    pub name: String,
+}
+
+fn string_attr(activate: &IMFActivate, key: &GUID) -> String {
+    let mut value = PWSTR::null();
+    let mut len = 0u32;
+    // SAFETY: GetAllocatedString reserva con CoTaskMemAlloc; se copia y se libera.
+    unsafe {
+        if activate.GetAllocatedString(key, &mut value, &mut len).is_err() || value.is_null() {
+            return String::new();
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(value.0, len as usize));
+        CoTaskMemFree(Some(value.0 as *const _));
+        text
+    }
+}
+
+/// Las cámaras conectadas, con su activador.
+fn devices() -> Vec<(Camera, IMFActivate)> {
+    if super::aac::startup().is_err() {
+        return Vec::new();
+    }
+    let enumerate = || -> windows::core::Result<Vec<(Camera, IMFActivate)>> {
+        // SAFETY: atributos propios; MFEnumDeviceSources devuelve un arreglo de
+        // `count` activadores reservado con CoTaskMemAlloc: se toma cada uno
+        // (pasa a ser nuestro) y luego se libera el arreglo.
+        unsafe {
+            let mut attributes: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attributes, 1)?;
+            let attributes = attributes.ok_or_else(windows::core::Error::empty)?;
+            attributes.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)?;
+            let mut array: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0u32;
+            MFEnumDeviceSources(&attributes, &mut array, &mut count)?;
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count as usize {
+                if let Some(activate) = std::ptr::read(array.add(i)) {
+                    let camera = Camera {
+                        id: string_attr(&activate, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK),
+                        name: string_attr(&activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME),
+                    };
+                    out.push((camera, activate));
+                }
+            }
+            if !array.is_null() {
+                CoTaskMemFree(Some(array as *const _));
+            }
+            Ok(out)
+        }
+    };
+    super::capture::com_init();
+    enumerate().unwrap_or_else(|e| {
+        log::warn!("No se pudieron listar las cámaras: {e}");
+        Vec::new()
+    })
+}
+
+pub fn cameras() -> Vec<Camera> {
+    devices().into_iter().map(|(camera, _)| camera).collect()
+}
+
+/// Recibe cada frame nuevo en el hilo de la cámara.
+pub type FrameSink = Box<dyn Fn(PixelBuffer) + Send>;
+
+/// Cámara abierta. Se cierra al soltarla.
+pub struct CameraCapture {
+    stop: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl CameraCapture {
+    /// Abre la cámara `id`. Espera (como mucho 5 s) a que la cámara acepte el formato.
+    pub fn start(id: &str, sink: FrameSink) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (id, thread_stop, thread_failed) = (id.to_string(), stop.clone(), failed.clone());
+        let thread = std::thread::Builder::new()
+            .name("butake-live-camera".into())
+            .spawn(move || {
+                super::capture::com_init();
+                let reader = match open(&id) {
+                    Ok(opened) => {
+                        let _ = ready_tx.send(Ok(()));
+                        opened
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if let Err(e) = read_loop(&reader, &sink, &thread_stop) {
+                    log::warn!("La cámara dejó de entregar imágenes: {e}");
+                    thread_failed.store(true, Ordering::Relaxed);
+                }
+                // SAFETY: la fuente es de este hilo y ya no se lee de ella.
+                unsafe {
+                    let _ = reader.source.Shutdown();
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Self { stop, failed, thread: Some(thread) }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                Err("la cámara no respondió".into())
+            }
+        }
+    }
+
+    /// La cámara se desconectó o dio un error.
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) || self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+}
+
+impl Drop for CameraCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Reader {
+    source: IMFMediaSource,
+    reader: IMFSourceReader,
+    width: u32,
+    height: u32,
+}
+
+const VIDEO_STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+fn unpack(value: u64) -> (u32, u32) {
+    ((value >> 32) as u32, value as u32)
+}
+
+/// Mejor formato nativo: hasta 1080p, y entre los del mayor tamaño, el de más
+/// fps (como mucho 60). Así se evita el 4K a 5 fps de muchas webcams.
+fn best_native(reader: &IMFSourceReader) -> Option<IMFMediaType> {
+    let mut best: Option<((u64, u32), IMFMediaType)> = None;
+    for index in 0..512 {
+        // SAFETY: se recorren los tipos nativos hasta que no hay más.
+        let Ok(media_type) = (unsafe { reader.GetNativeMediaType(VIDEO_STREAM, index) }) else { break };
+        // SAFETY: lectura de atributos de un tipo válido.
+        let (size, rate) = unsafe { (media_type.GetUINT64(&MF_MT_FRAME_SIZE), media_type.GetUINT64(&MF_MT_FRAME_RATE)) };
+        let Ok((w, h)) = size.map(unpack) else { continue };
+        let fps = rate.map(unpack).map(|(n, d)| if d == 0 { 0 } else { n / d }).unwrap_or(0);
+        if w > 1920 || h > 1080 {
+            continue;
+        }
+        let score = ((w as u64) * (h as u64), fps.min(60));
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, media_type));
+        }
+    }
+    best.map(|(_, media_type)| media_type)
+}
+
+fn open(id: &str) -> Result<Reader, String> {
+    let (_, activate) = devices().into_iter().find(|(camera, _)| camera.id == id).ok_or("la cámara no está conectada")?;
+    let open = || -> windows::core::Result<Reader> {
+        // SAFETY: activador y objetos de Media Foundation de este hilo.
+        unsafe {
+            let source: IMFMediaSource = activate.ActivateObject()?;
+            let mut attributes: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attributes, 1)?;
+            let attributes = attributes.ok_or_else(windows::core::Error::empty)?;
+            // El procesador de vídeo convierte NV12/YUY2/MJPEG a RGB32.
+            attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+            let reader = MFCreateSourceReaderFromMediaSource(&source, &attributes)?;
+            if let Some(native) = best_native(&reader) {
+                let _ = reader.SetCurrentMediaType(VIDEO_STREAM, None, &native);
+            }
+            let current = reader.GetCurrentMediaType(VIDEO_STREAM)?;
+            let (width, height) = unpack(current.GetUINT64(&MF_MT_FRAME_SIZE)?);
+            let output = MFCreateMediaType()?;
+            output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+            output.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)?;
+            if let Ok(rate) = current.GetUINT64(&MF_MT_FRAME_RATE) {
+                output.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
+            }
+            reader.SetCurrentMediaType(VIDEO_STREAM, None, &output)?;
+            reader.SetStreamSelection(VIDEO_STREAM, true)?;
+            Ok(Reader { source, reader, width, height })
+        }
+    };
+    let reader = open().map_err(|e| e.to_string())?;
+    log::info!("Cámara abierta: {}×{}", reader.width, reader.height);
+    Ok(reader)
+}
+
+fn read_loop(reader: &Reader, sink: &FrameSink, stop: &AtomicBool) -> windows::core::Result<()> {
+    let pool = BufferPool::new(reader.width, reader.height, Format::Bgrx);
+    let row = reader.width as usize * 4;
+    // Filas al derecho cuando la imagen viene de abajo arriba (paso negativo).
+    let mut flipped = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        let mut flags = 0u32;
+        let mut sample = None;
+        // SAFETY: lectura síncrona del flujo de vídeo; salidas locales.
+        unsafe { reader.reader.ReadSample(VIDEO_STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))? };
+        if flags & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+            return Err(windows::core::Error::empty());
+        }
+        let Some(sample) = sample else { continue };
+        let Some(image) = pool.get() else { continue };
+        // SAFETY: el búfer queda bloqueado mientras se lee y se desbloquea al final.
+        unsafe {
+            let buffer = sample.ConvertToContiguousBuffer()?;
+            if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>() {
+                let mut scan0 = std::ptr::null_mut();
+                let mut pitch = 0i32;
+                buffer2d.Lock2D(&mut scan0, &mut pitch)?;
+                let h = reader.height as usize;
+                if pitch >= row as i32 {
+                    let data = std::slice::from_raw_parts(scan0, pitch as usize * (h - 1) + row);
+                    image.upload(data, pitch as usize);
+                } else if pitch < 0 {
+                    flipped.resize(row * h, 0);
+                    for y in 0..h {
+                        let src = scan0.offset(y as isize * pitch as isize);
+                        std::ptr::copy_nonoverlapping(src, flipped.as_mut_ptr().add(y * row), row);
+                    }
+                    image.upload(&flipped, row);
+                }
+                let _ = buffer2d.Unlock2D();
+            } else {
+                let mut data = std::ptr::null_mut();
+                let mut len = 0u32;
+                buffer.Lock(&mut data, None, Some(&mut len))?;
+                // RGB32 sin IMF2DBuffer: según MF_MT_DEFAULT_STRIDE, de abajo arriba si es negativo.
+                let stride = reader
+                    .reader
+                    .GetCurrentMediaType(VIDEO_STREAM)
+                    .and_then(|t| t.GetUINT32(&MF_MT_DEFAULT_STRIDE))
+                    .map(|s| s as i32)
+                    .unwrap_or(row as i32);
+                let all = std::slice::from_raw_parts(data, len as usize);
+                if stride < 0 && all.len() >= row * reader.height as usize {
+                    let h = reader.height as usize;
+                    flipped.resize(row * h, 0);
+                    for y in 0..h {
+                        flipped[y * row..(y + 1) * row].copy_from_slice(&all[(h - 1 - y) * row..(h - y) * row]);
+                    }
+                    image.upload(&flipped, row);
+                } else {
+                    image.upload(all, stride.unsigned_abs().max(row as u32) as usize);
+                }
+                let _ = buffer.Unlock();
+            }
+        }
+        sink(image);
+    }
+    Ok(())
+}

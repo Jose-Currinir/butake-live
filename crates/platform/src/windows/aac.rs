@@ -51,7 +51,7 @@ pub struct AacEncoder {
 // el hilo que tiene el `AacEncoder`; `&mut self` impide usos simultáneos.
 unsafe impl Send for AacEncoder {}
 
-fn startup() -> Result<(), i32> {
+pub(crate) fn startup() -> Result<(), i32> {
     static STARTED: OnceLock<Result<(), i32>> = OnceLock::new();
     *STARTED.get_or_init(|| {
         super::capture::com_init();

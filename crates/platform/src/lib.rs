@@ -76,6 +76,15 @@ pub mod cg;
 #[path = "windows/cv.rs"]
 pub mod cv;
 #[cfg(windows)]
+#[path = "windows/d3d.rs"]
+pub mod d3d;
+#[cfg(windows)]
+#[path = "windows/screen.rs"]
+pub mod screen;
+#[cfg(windows)]
+#[path = "windows/camera.rs"]
+pub mod camera;
+#[cfg(windows)]
 #[path = "windows/fs.rs"]
 pub mod fs;
 #[cfg(windows)]

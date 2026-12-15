@@ -88,7 +88,9 @@ pub fn is_black(frame: &PixelBuffer) -> bool {
     if w == 0 || h == 0 {
         return false;
     }
-    let bgra = frame.bgra();
+    // Copia la imagen a la memoria: lento, pero sólo se pide para el aviso
+    // de imagen negra, no por frame.
+    let Some(bgra) = frame.read_bgra() else { return false };
     (0..27).all(|j| {
         (0..48).all(|i| {
             let (x, y) = ((2 * i + 1) * w / 96, (2 * j + 1) * h / 54);

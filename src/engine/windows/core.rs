@@ -1,20 +1,23 @@
 //! Motor en Windows: misma API que `engine/core.rs` para que la interfaz,
 //! las cuentas, el chat y la configuración funcionen igual.
 //!
-//! Estado: guarda la escena, el chat y los ajustes que le manda la interfaz, y
+//! Estado: guarda la escena, el chat y los ajustes que le manda la interfaz;
 //! captura el micrófono y el audio del sistema (WASAPI) hacia el `Mixer`
-//! común, con sus vúmetros. Todavía no captura vídeo, no compone, no codifica
-//! vídeo y no emite: `start_stream` y `start_record` fallan con un mensaje claro.
+//! común, y abre las pantallas, ventanas y cámaras de la escena (sus imágenes
+//! llegan a un `FrameSlot` por captura, como en macOS). Todavía no compone,
+//! no codifica vídeo y no emite: `start_stream` y `start_record` fallan con un
+//! mensaje claro.
 //!
 //! Lo que falta, en orden (ver `docs/WINDOWS.md`):
-//! 1. Captura de vídeo (`platform::capture`, Windows.Graphics.Capture / Media Foundation).
+//! 1. Vídeos (Media Foundation) y páginas web (WebView2) como fuentes.
 //! 2. Compositor D3D11 (`engine/windows/compositor.rs`) y preview.
 //! 3. Codificador Media Foundation (`engine/windows/video_encoder.rs`) y AAC (`platform::aac`).
 //! 4. Unir todo con los módulos comunes (`output`, `rtmp`, `recorder`, `enhanced`),
 //!    que ya compilan y no cambian.
 
 use super::audio::Mixer;
-use super::devices::AudioSession;
+use super::capture::{CaptureKey, FrameSlot};
+use super::devices::{AudioSession, VideoSession};
 use super::stats::{FrameHealth, Levels, Stats};
 use super::sys::PixelBuffer;
 use platform::capture::AudioSource;
@@ -22,7 +25,9 @@ use crate::config::{AudioSettings, Canvas, Config, Destination, Scene, SourceKin
 use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -48,9 +53,60 @@ struct Inner {
     twitch_alert: Mutex<Option<Arc<crate::config::TwitchAlert>>>,
     mixer: Arc<Mixer>,
     audio_sessions: Mutex<AudioSessions>,
+    captures: Mutex<HashMap<CaptureKey, CaptureEntry>>,
     /// Se conserva para que la interfaz no vea el canal cerrado; el preview
     /// avisará por aquí cuando exista el compositor D3D11.
     _preview_tx: async_channel::Sender<()>,
+}
+
+/// Una captura de vídeo abierta para una o varias fuentes.
+struct CaptureEntry {
+    slot: Arc<FrameSlot>,
+    /// La sesión se abre en otro hilo (una cámara puede tardar segundos):
+    /// mientras tanto, o si falló, queda en `None`.
+    session: Arc<Mutex<Option<VideoSession>>>,
+    opening: Arc<std::sync::atomic::AtomicBool>,
+    last_attempt: Instant,
+}
+
+/// Entre dos intentos de reabrir una captura que falló.
+const CAPTURE_RETRY: Duration = Duration::from_secs(3);
+
+impl CaptureEntry {
+    fn open(key: CaptureKey, fps: u32) -> Self {
+        let entry = Self {
+            slot: Arc::new(FrameSlot::default()),
+            session: Arc::new(Mutex::new(None)),
+            opening: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_attempt: Instant::now(),
+        };
+        entry.start(key, fps);
+        entry
+    }
+
+    fn start(&self, key: CaptureKey, fps: u32) {
+        if self.opening.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (slot, session, opening) = (self.slot.clone(), self.session.clone(), self.opening.clone());
+        platform::process::spawn_detached("butake-live-open-capture", move || {
+            let opened = VideoSession::start(&key, slot, fps);
+            // Si la fuente se quitó mientras tanto, nadie más tiene `session` y
+            // la captura se cierra al salir de aquí.
+            let previous = std::mem::replace(&mut *session.lock(), opened);
+            opening.store(false, Ordering::Release);
+            drop(previous);
+        });
+    }
+
+    /// Sin sesión (o con una que falló) y sin otro intento en curso.
+    fn needs_reopen(&self) -> bool {
+        !self.opening.load(Ordering::Acquire) && self.session.lock().as_ref().is_none_or(VideoSession::has_failed)
+    }
+}
+
+fn shown(source: &crate::config::Source, vertical: bool) -> bool {
+    source.visible || (vertical && source.layout(Canvas::Vertical).visible)
 }
 
 #[derive(Default)]
@@ -93,11 +149,13 @@ impl Engine {
             twitch_alert: Mutex::new(None),
             mixer: Mixer::start(),
             audio_sessions: Mutex::new(AudioSessions::default()),
+            captures: Mutex::new(HashMap::new()),
             _preview_tx: preview_tx,
         });
-        log::warn!("Motor de Windows incompleto: audio sí; vídeo, composición y emisión todavía no");
+        log::warn!("Motor de Windows incompleto: captura sí; composición y emisión todavía no");
         let engine = Self { inner };
         engine.apply_audio(&config.audio);
+        engine.sync_captures();
         (engine, preview_rx)
     }
 
@@ -129,6 +187,48 @@ impl Engine {
 
     pub fn set_scene(&self, scene: &Scene) {
         *self.inner.scene.lock() = Arc::new(scene.clone());
+        self.sync_captures();
+    }
+
+    /// Abre las capturas que pide la escena y cierra las que ya no usa.
+    /// TODO(windows): como en macOS, mantener abiertas en directo las de otras
+    /// escenas (`standby`) y las de la escena de origen de una transición.
+    fn sync_captures(&self) {
+        let scene = self.inner.scene.lock().clone();
+        let vertical = self.inner.vertical.lock().is_some();
+        let fps = self.inner.video.lock().fps.max(1);
+        let mut needed: Vec<CaptureKey> = Vec::new();
+        for source in scene.sources.iter().filter(|s| shown(s, vertical)) {
+            if let Some(key) = CaptureKey::for_source(&source.kind).filter(|k| !needed.contains(k)) {
+                needed.push(key);
+            }
+        }
+        let mut captures = self.inner.captures.lock();
+        let unused: Vec<CaptureKey> = captures.keys().filter(|key| !needed.contains(key)).cloned().collect();
+        let removed: Vec<CaptureEntry> = unused.iter().filter_map(|key| captures.remove(key)).collect();
+        if !removed.is_empty() {
+            // Cerrar una cámara puede tardar: nunca en el hilo de la interfaz.
+            platform::process::spawn_detached("butake-live-close-capture", move || drop(removed));
+        }
+        for key in needed {
+            captures.entry(key.clone()).or_insert_with(|| CaptureEntry::open(key, fps));
+        }
+    }
+
+    /// Reabre las capturas que fallaron (ventana cerrada y vuelta a abrir,
+    /// cámara reconectada), como mucho cada `CAPTURE_RETRY`.
+    fn check_captures(&self) {
+        let fps = self.inner.video.lock().fps.max(1);
+        let now = Instant::now();
+        for (key, entry) in self.inner.captures.lock().iter_mut() {
+            if matches!(key, CaptureKey::Video(_) | CaptureKey::Browser(_)) {
+                continue;
+            }
+            if now.duration_since(entry.last_attempt) >= CAPTURE_RETRY && entry.needs_reopen() {
+                entry.last_attempt = now;
+                entry.start(key.clone(), fps);
+            }
+        }
     }
 
     pub fn set_scenes(&self, _scenes: &[Scene]) {}
@@ -158,11 +258,19 @@ impl Engine {
 
     pub fn set_vertical(&self, size: Option<(u32, u32)>) {
         *self.inner.vertical.lock() = size;
+        self.sync_captures();
     }
 
     pub fn set_preview_canvases(&self, _canvases: &[Canvas]) {}
 
-    pub fn restart_capture(&self, _kind: &SourceKind) {}
+    pub fn restart_capture(&self, kind: &SourceKind) {
+        if let Some(key) = CaptureKey::for_source(kind) {
+            if let Some(removed) = self.inner.captures.lock().remove(&key) {
+                platform::process::spawn_detached("butake-live-close-capture", move || drop(removed));
+            }
+            self.sync_captures();
+        }
+    }
 
     /// Volúmenes, silencio y qué se captura. Como en macOS: sólo se reabre
     /// una captura si cambia el dispositivo o se activa o desactiva.
@@ -201,6 +309,7 @@ impl Engine {
     /// Reabre el micrófono o el audio del sistema si se desconectaron o, sin
     /// emitir ni grabar, si cambió el dispositivo predeterminado de Windows.
     pub fn check_audio_devices(&self) {
+        self.check_captures();
         let follow_default = !(self.is_streaming() || self.is_recording());
         let mixer = &self.inner.mixer;
         let (mic, system) = {
@@ -237,13 +346,24 @@ impl Engine {
         }
     }
 
-    /// Sin captura, ninguna fuente tiene imagen.
     pub fn frame_health(&self, scene: &Scene) -> Vec<(u64, FrameHealth)> {
+        let vertical = self.inner.vertical.lock().is_some();
+        let slots: HashMap<CaptureKey, Arc<FrameSlot>> =
+            self.inner.captures.lock().iter().map(|(key, entry)| (key.clone(), entry.slot.clone())).collect();
         scene
             .sources
             .iter()
-            .filter(|s| super::capture::CaptureKey::for_source(&s.kind).is_some())
-            .map(|s| (s.id, FrameHealth::Missing))
+            .filter(|s| shown(s, vertical))
+            .filter_map(|source| {
+                let key = CaptureKey::for_source(&source.kind)?;
+                let health = match slots.get(&key).and_then(|slot| slot.get()) {
+                    None => FrameHealth::Missing,
+                    Some(_) if matches!(source.kind, SourceKind::Browser(_)) => FrameHealth::Ok,
+                    Some(frame) if super::sys::is_black(&frame) => FrameHealth::Black,
+                    Some(_) => FrameHealth::Ok,
+                };
+                Some((source.id, health))
+            })
             .collect()
     }
 
@@ -267,8 +387,14 @@ impl Engine {
         None
     }
 
-    pub fn native_size(&self, _source_id: u64) -> Option<(f32, f32)> {
-        None
+    /// Tamaño en píxeles de la última imagen de la fuente.
+    pub fn native_size(&self, source_id: u64) -> Option<(f32, f32)> {
+        let key = {
+            let scene = self.inner.scene.lock();
+            CaptureKey::for_source(&scene.sources.iter().find(|s| s.id == source_id)?.kind)?
+        };
+        let frame = self.inner.captures.lock().get(&key)?.slot.get()?;
+        Some((frame.width() as f32, frame.height() as f32))
     }
 
     // ----- emisión y grabación -----
@@ -328,6 +454,7 @@ impl Engine {
     pub fn wait_for_outputs(&self) {}
 
     pub fn shutdown(&self) {
+        self.inner.captures.lock().clear();
         let mut sessions = self.inner.audio_sessions.lock();
         sessions.mic = None;
         sessions.system = None;

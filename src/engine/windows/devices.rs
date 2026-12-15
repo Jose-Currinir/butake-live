@@ -1,13 +1,13 @@
 //! Pantallas, ventanas, cámaras y micrófonos en Windows.
 //!
-//! Estado: pantallas, micrófonos y audio del sistema (WASAPI). Falta:
-//! - TODO(windows): ventanas capturables (`EnumWindows` filtrando las visibles
-//!   con título, o `GraphicsCapturePicker`).
-//! - TODO(windows): cámaras con Media Foundation (`MFEnumDeviceSources` con
-//!   `MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID`).
+//! Pantallas y ventanas con Windows.Graphics.Capture, cámaras con Media
+//! Foundation, micrófonos y audio del sistema con WASAPI.
 
-pub use super::device_list::{DeviceInfo, DisplayInfo, ShareableContent};
+pub use super::device_list::{DeviceInfo, DisplayInfo, ShareableContent, WindowInfo};
 use super::audio::AudioInput;
+use super::capture::{CaptureKey, FrameSlot};
+use platform::camera::CameraCapture;
+use platform::screen::{ScreenCapture, Target};
 use platform::capture::{AudioCapture, AudioSource};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,7 +30,11 @@ pub fn list_shareable() -> ShareableContent {
             DisplayInfo { id, uuid: platform::cg::display_uuid(id), width, height }
         })
         .collect();
-    ShareableContent { displays, windows: Vec::new() }
+    let windows = platform::screen::windows()
+        .into_iter()
+        .map(|w| WindowInfo { id: w.id, title: w.title, app: w.app, width: w.width, height: w.height })
+        .collect();
+    ShareableContent { displays, windows }
 }
 
 /// Nombre de cada pantalla. Por ahora el de dispositivo (`\\.\DISPLAY1`);
@@ -51,7 +55,7 @@ fn to_info(device: platform::capture::Device) -> DeviceInfo {
 }
 
 pub fn list_cameras() -> Vec<DeviceInfo> {
-    platform::capture::list_devices(true).into_iter().map(to_info).collect()
+    platform::camera::cameras().into_iter().map(|c| DeviceInfo { id: c.id, name: c.name }).collect()
 }
 
 pub fn list_microphones() -> Vec<DeviceInfo> {
@@ -98,3 +102,47 @@ pub fn name_from_unique_id(_id: &str) -> Option<String> {
 /// En macOS oculta los avisos del sistema en las capturas. Windows.Graphics.Capture
 /// no captura las notificaciones del sistema por defecto.
 pub fn set_hide_notifications(_on: bool) {}
+
+/// Captura de vídeo que publica en un `FrameSlot`. Se detiene al soltarla.
+pub enum VideoSession {
+    Screen(ScreenCapture),
+    Camera(CameraCapture),
+}
+
+impl VideoSession {
+    /// Abre la captura de `key` a `fps` como mucho. `None` si no se pudo (la
+    /// fuente se queda sin imagen y se reintenta más tarde) o si en Windows
+    /// todavía no hay captura para ese tipo de fuente (vídeos y páginas).
+    pub fn start(key: &CaptureKey, slot: Arc<FrameSlot>, fps: u32) -> Option<Self> {
+        let screen = |target: Target, cursor: bool| {
+            let slot = slot.clone();
+            ScreenCapture::start(target, cursor, fps, Box::new(move |frame| slot.publish(frame)))
+        };
+        let opened = match key {
+            CaptureKey::Display { display, cursor } => {
+                let ids = platform::cg::active_displays();
+                let Some(id) = display.resolve(ids, platform::cg::display_uuid) else {
+                    log::warn!("La pantalla {display:?} no está conectada");
+                    return None;
+                };
+                screen(Target::Display(id), *cursor).map(VideoSession::Screen)
+            }
+            CaptureKey::Window(id) => screen(Target::Window(*id), true).map(VideoSession::Screen),
+            CaptureKey::Camera(id) => {
+                let slot = slot.clone();
+                CameraCapture::start(id, Box::new(move |frame| slot.publish(frame))).map(VideoSession::Camera)
+            }
+            // TODO(windows): vídeos con Media Foundation y páginas con WebView2.
+            CaptureKey::Video(_) | CaptureKey::Browser(_) => return None,
+        };
+        opened.map_err(|e| log::warn!("No se pudo abrir la captura {key:?}: {e}")).ok()
+    }
+
+    /// La ventana se cerró, la pantalla o la cámara se desconectó.
+    pub fn has_failed(&self) -> bool {
+        match self {
+            VideoSession::Screen(capture) => capture.is_closed(),
+            VideoSession::Camera(capture) => capture.has_failed(),
+        }
+    }
+}
