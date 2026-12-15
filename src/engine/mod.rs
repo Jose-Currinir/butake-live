@@ -18,6 +18,7 @@ pub mod hub;
 pub mod keyframe;
 pub mod sys;
 pub mod output;
+pub mod overlay;
 pub mod recorder;
 pub mod rtmp;
 pub mod stats;
@@ -45,6 +46,15 @@ pub mod video_encoder;
 #[cfg(windows)]
 #[path = "windows/compositor.rs"]
 pub mod compositor;
+#[cfg(windows)]
+#[path = "windows/alerts.rs"]
+mod alerts;
+#[cfg(windows)]
+#[path = "windows/cards.rs"]
+mod cards;
+#[cfg(windows)]
+#[path = "windows/chat_feed.rs"]
+mod chat_feed;
 #[cfg(windows)]
 #[path = "windows/core.rs"]
 pub mod core;

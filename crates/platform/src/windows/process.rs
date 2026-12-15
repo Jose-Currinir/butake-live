@@ -56,10 +56,28 @@ pub enum ThreadQos {
     Utility,
 }
 
+/// Registra el hilo actual en el planificador multimedia de Windows (MMCSS)
+/// con la tarea `task` ("Pro Audio", "Capture", "Playback"…), como hace OBS:
+/// así no se corta con el equipo cargado. Dura lo que el hilo.
+pub fn register_media_thread(task: &str) -> bool {
+    let name: Vec<u16> = task.encode_utf16().chain([0]).collect();
+    let mut index = 0u32;
+    // SAFETY: nombre terminado en nulo y salida local. El registro se suelta
+    // solo al acabar el hilo.
+    let handle = unsafe { windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) };
+    if handle.is_null() {
+        log::debug!("MMCSS no aceptó el hilo ({task})");
+        return false;
+    }
+    true
+}
+
 /// Fija la prioridad del hilo actual. Devuelve `false` si el sistema la rechaza.
-/// TODO(windows): registrar los hilos de audio y vídeo en MMCSS
-/// (`AvSetMmThreadCharacteristicsW("Pro Audio")`) como hace OBS.
+/// Los hilos con plazo de cada frame o bloque de audio entran además en MMCSS.
 pub fn set_thread_qos(qos: ThreadQos) -> bool {
+    if qos == ThreadQos::UserInteractive {
+        register_media_thread("Pro Audio");
+    }
     let priority = match qos {
         ThreadQos::UserInteractive => THREAD_PRIORITY_TIME_CRITICAL,
         ThreadQos::UserInitiated => THREAD_PRIORITY_ABOVE_NORMAL,

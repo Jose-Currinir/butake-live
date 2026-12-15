@@ -2,15 +2,25 @@
 //! `platform::render` con Direct3D 11 (el equivalente de `engine/compositor.rs`
 //! sobre Metal).
 //!
-//! Estado: pantallas, ventanas, cámaras y colores, con posición, recorte,
-//! opacidad, esquinas redondeadas, círculo y borde, y el preview de cada
-//! lienzo. Falta (TODO(windows)): imágenes (WIC), textos y cuenta atrás
-//! (DirectWrite), chat y alertas, sombras, recorte de fondo y transiciones.
+//! Pantallas, ventanas, cámaras, vídeos y páginas llegan como texturas; las
+//! imágenes de archivo se decodifican con WIC en otro hilo; textos, cuentas
+//! atrás, el mensaje destacado, el chat y las alertas se dibujan en la CPU con
+//! Direct2D (`cards`) y se guardan mientras no cambien. Cada fuente lleva su
+//! recorte, opacidad, máscara, borde y sombra.
+//!
+//! No hay recorte de fondo de la persona (Vision en macOS): en Windows la
+//! cámara sale entera.
 
-use crate::config::{Countdown, Mask, Scene, SourceKind, contain};
+use super::cards::{self, Card};
+use crate::config::{ChatHighlight, ChatOverlayStyle, Countdown, Mask, Scene, Source, SourceKind, TwitchAlert, contain};
+use crate::engine::overlay::{CHAT_ENTRANCE, CHAT_EXIT, CHAT_RADIUS, CHAT_RELAY, ChatPose, DepartingChat};
 use platform::cv::{BufferPool, Format, PixelBuffer};
 use platform::render::{Fill, Quad, Renderer};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 /// Medición del tiempo de GPU del compositor (pruebas de rendimiento).
 pub(crate) static MEASURE_METAL: AtomicBool = AtomicBool::new(false);
@@ -18,14 +28,13 @@ pub(crate) static METAL_NS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SCALED_PREVIEWS: AtomicU64 = AtomicU64::new(0);
 
 /// Tamaño en píxeles de una imagen en disco.
-/// TODO(windows): leerlo con WIC (`IWICImagingFactory::CreateDecoderFromFilename`).
-pub fn image_size(_path: &str) -> Option<(f32, f32)> {
-    None
+pub fn image_size(path: &str) -> Option<(f32, f32)> {
+    platform::draw::file_size(path).map(|(w, h)| (w as f32, h as f32))
 }
 
-/// Tamaño de la caja de una cuenta atrás. TODO(windows): medir con DirectWrite.
-pub fn countdown_size(_countdown: &Countdown) -> Option<(f32, f32)> {
-    None
+/// Tamaño de la caja de una cuenta atrás.
+pub fn countdown_size(countdown: &Countdown) -> Option<(f32, f32)> {
+    cards::countdown_size(countdown)
 }
 
 /// Imagen del preview ya en memoria (BGRA, `width * 4` bytes por fila) para
@@ -37,59 +46,59 @@ pub struct PreviewImage {
     pub seq: u64,
 }
 
-const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+pub(super) const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
-/// Rectángulos de la escena, de atrás adelante. `frame_for` da la última
-/// imagen de una fuente con captura.
-pub fn quads(scene: &Scene, mut frame_for: impl FnMut(&SourceKind) -> Option<PixelBuffer>) -> Vec<Quad> {
-    let mut quads = Vec::with_capacity(scene.sources.len());
-    for source in &scene.sources {
-        if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
-            continue;
-        }
-        let frame = match &source.kind {
-            SourceKind::Color { rgb } => {
-                quads.push(Quad::plain(Fill::Color(*rgb), [source.x, source.y, source.w, source.h], FULL_UV, source.opacity));
-                continue;
-            }
-            SourceKind::Display { .. }
-            | SourceKind::Window { .. }
-            | SourceKind::Camera { .. }
-            | SourceKind::Video { .. }
-            | SourceKind::Browser(_) => frame_for(&source.kind),
-            // TODO(windows): imágenes, textos, cuenta atrás, chat y alertas.
-            _ => None,
-        };
-        let Some(frame) = frame else { continue };
-        let (iw, ih) = (frame.width() as f32, frame.height() as f32);
-        if iw < 1.0 || ih < 1.0 {
-            continue;
-        }
-        // "Contain": la parte visible nunca se deforma dentro de su rectángulo.
-        let ((x, y, w, h), _) = contain(source.rect(), source.crop.visible((iw, ih)));
-        let effects = &source.effects;
-        let radius = match effects.mask {
-            Mask::None => 0.0,
-            Mask::Rounded => effects.radius.max(0.0),
-            Mask::Circle => 1.0e6,
-        };
-        // El círculo es un círculo centrado en la imagen, no una cápsula.
-        let shape = if effects.mask == Mask::Circle { (w.min(h), w.min(h)) } else { (w, h) };
-        quads.push(Quad {
-            fill: Fill::Image(frame),
-            rect: [x, y, w, h],
-            uv: source.crop.uv((iw, ih)),
-            opacity: source.opacity,
-            shape,
-            radius,
-            border: effects.border_width.clamp(0.0, w.min(h) / 2.0),
-            border_rgb: effects.border_rgb,
-        });
-    }
-    quads
+/// Qué versión de la imagen de una fuente es (las que cambian solas).
+#[derive(Clone, PartialEq)]
+enum Detail {
+    Static,
+    Countdown { seconds: u64, finished: bool },
+    Chat(Arc<ChatHighlight>, u32),
 }
 
-fn pool_for(pool: &mut Option<BufferPool>, (w, h): (u32, u32)) -> Option<PixelBuffer> {
+struct Cached {
+    kind: SourceKind,
+    detail: Detail,
+    image: Option<PixelBuffer>,
+    /// Imagen de archivo aún decodificándose.
+    loading: Option<Receiver<Option<platform::draw::Bitmap>>>,
+}
+
+/// Lo que mira el compositor además de la escena.
+#[derive(Clone, Default)]
+pub struct Overlays {
+    pub chat: Option<Arc<ChatHighlight>>,
+    pub messages: Arc<Vec<crate::config::ChatMessage>>,
+    pub alert: Option<Arc<TwitchAlert>>,
+    /// En directo (el chat en vivo cambia su aspecto).
+    pub live: bool,
+}
+
+/// Estado del mensaje destacado: el que entra y los que se van.
+#[derive(Default)]
+struct ChatState {
+    chat: Option<Arc<ChatHighlight>>,
+    since: Option<Instant>,
+    leaving: Vec<DepartingChat>,
+}
+
+impl ChatState {
+    fn update(&mut self, chat: Option<Arc<ChatHighlight>>, clock: Instant) {
+        let same_message = matches!((&self.chat, &chat), (Some(old), Some(new)) if old.key == new.key);
+        if self.chat != chat && !same_message {
+            let age = self.since.map_or(CHAT_ENTRANCE, |since| clock.saturating_duration_since(since));
+            if let Some(old) = self.chat.take().filter(|_| age > Duration::ZERO) {
+                self.leaving.push(DepartingChat { chat: old, since: clock, age, replaced: chat.is_some() });
+            }
+            let start = self.leaving.last().map_or(clock, |old| clock.max(old.since + CHAT_RELAY));
+            self.since = chat.is_some().then_some(start);
+        }
+        self.chat = chat;
+        self.leaving.retain(|old| clock < old.since + CHAT_EXIT);
+    }
+}
+
+pub(super) fn pool_for(pool: &mut Option<BufferPool>, (w, h): (u32, u32)) -> Option<PixelBuffer> {
     if pool.as_ref().is_none_or(|p| p.size() != (w, h)) {
         *pool = Some(BufferPool::new(w, h, Format::Bgra));
     }
@@ -101,12 +110,39 @@ pub struct Compositor {
     renderer: Renderer,
     program: Option<BufferPool>,
     preview: Option<BufferPool>,
+    cache: HashMap<u64, Vec<Cached>>,
+    chat: ChatState,
+    feeds: HashMap<u64, super::chat_feed::Feed>,
+    alert: super::alerts::AlertState,
+    clock: Instant,
+    canvas: (f32, f32),
+    /// Tamaño de la imagen de cada fuente (para el editor).
+    pub native_sizes: HashMap<u64, (f32, f32)>,
+    /// Dónde quedó el mensaje destacado en el lienzo.
+    pub chat_rect: Option<(f32, f32, f32, f32)>,
+    /// Fuentes compuestas en este fotograma (una o dos escenas).
+    seen: Vec<u64>,
+    now_ms: u64,
 }
 
 impl Compositor {
     pub fn new() -> Option<Self> {
         match Renderer::new() {
-            Ok(renderer) => Some(Self { renderer, program: None, preview: None }),
+            Ok(renderer) => Some(Self {
+                renderer,
+                program: None,
+                preview: None,
+                cache: HashMap::new(),
+                chat: ChatState::default(),
+                feeds: HashMap::new(),
+                alert: Default::default(),
+                clock: Instant::now(),
+                canvas: (1920.0, 1080.0),
+                native_sizes: HashMap::new(),
+                chat_rect: None,
+                seen: Vec::new(),
+                now_ms: 0,
+            }),
             Err(e) => {
                 log::error!("No se pudo crear el compositor Direct3D 11: {e}");
                 None
@@ -114,16 +150,209 @@ impl Compositor {
         }
     }
 
-    /// Compone `scene` en una imagen de `size` (el lienzo).
-    pub fn render_program(
+    /// Imagen de la fuente para esta versión, de la caché o hecha con `make`.
+    fn cached(&mut self, source: &Source, detail: Detail, make: impl FnOnce() -> Option<Card>) -> Option<PixelBuffer> {
+        let entries = self.cache.entry(source.id).or_default();
+        if let Some(hit) = entries.iter().find(|e| e.kind == source.kind && e.detail == detail) {
+            return hit.image.clone();
+        }
+        // Se quedan las versiones anteriores del mensaje (salen mientras entra
+        // el nuevo); lo demás se suelta antes de dibujar lo nuevo.
+        entries.retain(|e| matches!((&e.detail, &detail), (Detail::Chat(..), Detail::Chat(..))) && e.kind == source.kind);
+        while entries.len() >= 4 {
+            entries.remove(0);
+        }
+        let image = make().and_then(|card| cards::rasterize(&card));
+        entries.push(Cached { kind: source.kind.clone(), detail, image: image.clone(), loading: None });
+        image
+    }
+
+    /// Imagen de archivo: se decodifica en otro hilo; mientras tanto no se dibuja.
+    fn file_image(&mut self, source: &Source, path: &str) -> Option<PixelBuffer> {
+        let entries = self.cache.entry(source.id).or_default();
+        if let Some(entry) = entries.iter_mut().find(|e| e.kind == source.kind && e.detail == Detail::Static) {
+            if let Some(rx) = &entry.loading {
+                match rx.try_recv() {
+                    Ok(bitmap) => {
+                        entry.loading = None;
+                        entry.image = bitmap.as_ref().and_then(cards::upload);
+                    }
+                    Err(TryRecvError::Empty) => return None,
+                    Err(TryRecvError::Disconnected) => entry.loading = None,
+                }
+            }
+            return entry.image.clone();
+        }
+        entries.clear();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let path = path.to_string();
+        platform::process::spawn_detached("butake-live-image", move || {
+            let bitmap = platform::draw::decode_file(&path);
+            if bitmap.is_none() {
+                log::warn!("No se pudo leer la imagen {path}");
+            }
+            let _ = tx.send(bitmap);
+        });
+        entries.push(Cached { kind: source.kind.clone(), detail: Detail::Static, image: None, loading: Some(rx) });
+        None
+    }
+
+    /// Imagen de las fuentes que no son captura (o `None` si no tienen).
+    fn raster_for(&mut self, source: &Source, now_ms: u64) -> Option<PixelBuffer> {
+        match &source.kind {
+            SourceKind::Image { path } => self.file_image(source, path),
+            SourceKind::Text { text, size, rgb } => {
+                self.cached(source, Detail::Static, || cards::text_card(text, *size, *rgb))
+            }
+            SourceKind::Countdown(countdown) => {
+                let detail = Detail::Countdown {
+                    seconds: countdown.remaining_secs(now_ms),
+                    finished: countdown.is_finished(now_ms),
+                };
+                self.cached(source, detail, || cards::countdown_card(&countdown.display_text(now_ms), &countdown.style))
+            }
+            _ => None,
+        }
+    }
+
+    /// Rectángulos de la escena, de atrás adelante. `frame_for` da la última
+    /// imagen de una fuente con captura.
+    pub fn quads(
         &mut self,
         scene: &Scene,
-        size: (u32, u32),
-        frame_for: impl FnMut(&SourceKind) -> Option<PixelBuffer>,
-    ) -> Option<PixelBuffer> {
+        overlays: &Overlays,
+        mut frame_for: impl FnMut(&SourceKind) -> Option<PixelBuffer>,
+    ) -> Vec<Quad> {
+        let now_ms = self.now_ms;
+        let mut quads = Vec::with_capacity(scene.sources.len() + 4);
+        for source in &scene.sources {
+            self.seen.push(source.id);
+            if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
+                continue;
+            }
+            let frame = match &source.kind {
+                SourceKind::Color { rgb } => {
+                    self.native_sizes.insert(source.id, (source.w, source.h));
+                    let rect = [source.x, source.y, source.w, source.h];
+                    let mut quad = Quad::plain(Fill::Color(*rgb), rect, FULL_UV, source.opacity);
+                    shape_quad(&mut quad, source, source.w, source.h, &mut quads);
+                    quads.push(quad);
+                    continue;
+                }
+                SourceKind::Chat(style) => {
+                    self.compose_chat(source, style, &mut quads);
+                    continue;
+                }
+                SourceKind::ChatFeed(style) => {
+                    self.native_sizes.insert(source.id, (source.w, source.h));
+                    let feed = self.feeds.entry(source.id).or_default();
+                    feed.draw(source, style, &overlays.messages, overlays.live, self.clock, &mut quads);
+                    continue;
+                }
+                SourceKind::TwitchAlerts(style) => {
+                    self.native_sizes.insert(source.id, (source.w, source.h));
+                    self.alert.draw(source, style, self.clock);
+                    continue;
+                }
+                SourceKind::Display { .. }
+                | SourceKind::Window { .. }
+                | SourceKind::Camera { .. }
+                | SourceKind::Video { .. }
+                | SourceKind::Browser(_) => frame_for(&source.kind),
+                SourceKind::Image { .. } | SourceKind::Text { .. } | SourceKind::Countdown(_) => {
+                    self.raster_for(source, now_ms)
+                }
+            };
+            let Some(frame) = frame else { continue };
+            let (iw, ih) = (frame.width() as f32, frame.height() as f32);
+            if iw < 1.0 || ih < 1.0 {
+                continue;
+            }
+            self.native_sizes.insert(source.id, (iw, ih));
+            // "Contain": la parte visible nunca se deforma dentro de su rectángulo.
+            let ((x, y, w, h), _) = contain(source.rect(), source.crop.visible((iw, ih)));
+            let mut quad = Quad::plain(Fill::Image(frame), [x, y, w, h], source.crop.uv((iw, ih)), source.opacity);
+            shape_quad(&mut quad, source, w, h, &mut quads);
+            quads.push(quad);
+        }
+        quads
+    }
+
+    fn compose_chat(&mut self, source: &Source, style: &ChatOverlayStyle, quads: &mut Vec<Quad>) {
+        if self.chat.chat.is_none() && self.chat.leaving.is_empty() {
+            self.cache.remove(&source.id);
+            return;
+        }
+        let clock = self.clock;
+        let wrap = source.w.max(120.0);
+        let mut shown: Vec<(Arc<ChatHighlight>, ChatPose, bool)> =
+            self.chat.leaving.iter().map(|old| (old.chat.clone(), old.pose(clock), false)).collect();
+        if let Some(chat) = &self.chat.chat {
+            let age = self.chat.since.map_or(CHAT_ENTRANCE, |since| clock.saturating_duration_since(since));
+            shown.push((chat.clone(), ChatPose::entering(age), true));
+        }
+        let any_leaving = !self.chat.leaving.is_empty();
+        for (chat, pose, current) in shown {
+            let detail = Detail::Chat(chat.clone(), wrap.round() as u32);
+            let Some(image) = self.cached(source, detail, || cards::chat_card(&chat, style, wrap)) else { continue };
+            let (iw, ih) = (image.width() as f32, image.height() as f32);
+            if current {
+                self.native_sizes.insert(source.id, (iw, ih));
+            }
+            let fit = (source.w / iw).min(source.h / ih).min(1.0);
+            let opacity = source.opacity * pose.opacity;
+            if opacity == 0.0 && any_leaving {
+                continue;
+            }
+            // En horizontal va pegado al borde inferior izquierdo del rectángulo;
+            // en vertical, centrado en él.
+            let (w, h) = (iw * fit, ih * fit);
+            let (x, y) = if self.canvas.1 > self.canvas.0 {
+                (source.x + (source.w - w) / 2.0, source.y + (source.h - h) / 2.0)
+            } else {
+                (source.x, source.y + source.h - h)
+            };
+            if current {
+                self.chat_rect = Some((x, y, w, h));
+            }
+            let y = y + pose.drop * (h * 0.24).clamp(14.0, 36.0);
+            let size = style.size.clamp(8.0, 400.0) * fit;
+            push_card(quads, image, [x, y, w, h], size, opacity, opacity);
+        }
+    }
+
+    /// Empieza un fotograma: la hora de las animaciones, el tamaño del lienzo
+    /// y lo que se superpone. Luego `quads` por cada escena y `end`.
+    pub fn begin(&mut self, size: (u32, u32), clock: Instant, overlays: &Overlays) {
+        self.clock = clock;
+        self.now_ms = crate::config::now_ms();
+        self.canvas = (size.0 as f32, size.1 as f32);
+        self.seen.clear();
+        self.chat_rect = None;
+        self.chat.update(overlays.chat.clone(), clock);
+        self.alert.begin(overlays.alert.clone(), clock);
+    }
+
+    /// Suelta lo de las fuentes que ya no se han compuesto.
+    pub fn end(&mut self) {
+        let seen = std::mem::take(&mut self.seen);
+        self.cache.retain(|id, _| seen.contains(id));
+        self.feeds.retain(|id, _| seen.contains(id));
+        self.native_sizes.retain(|id, _| seen.contains(id));
+        self.seen = seen;
+    }
+
+    /// Dibuja `quads` en una imagen nueva de `size`.
+    pub fn draw(&mut self, size: (u32, u32), quads: &[Quad]) -> Option<PixelBuffer> {
         let target = pool_for(&mut self.program, (size.0.max(2), size.1.max(2)))?;
-        self.renderer.render(&target, 0x000000, &quads(scene, frame_for));
+        self.renderer.render(&target, 0x000000, quads);
         Some(target)
+    }
+
+    /// Rectángulos de la alerta de Twitch del último `quads` (si hay) y si
+    /// es una prueba que sólo va al preview.
+    pub fn alert_quads(&self) -> Option<(&[Quad], bool)> {
+        (!self.alert.quads.is_empty()).then_some((self.alert.quads.as_slice(), self.alert.preview_only))
     }
 
     /// `program` en NV12 (BT.709, rango limitado) para el codificador.
@@ -140,4 +369,35 @@ impl Compositor {
         let mut bgra = Vec::new();
         self.renderer.read(&target, &mut bgra).then_some(PreviewImage { width: pw, height: ph, bgra, seq })
     }
+}
+
+/// Máscara, borde y sombra de la fuente sobre `quad` (ya en su rectángulo de
+/// `w`×`h`); la sombra va antes, en `quads`.
+fn shape_quad(quad: &mut Quad, source: &Source, w: f32, h: f32, quads: &mut Vec<Quad>) {
+    let effects = &source.effects;
+    let radius = match effects.mask {
+        Mask::None => 0.0,
+        Mask::Rounded => effects.radius.max(0.0),
+        Mask::Circle => 1.0e6,
+    };
+    // El círculo es un círculo centrado en la imagen, no una cápsula.
+    let shape = if effects.mask == Mask::Circle { (w.min(h), w.min(h)) } else { (w, h) };
+    quad.shape = shape;
+    quad.radius = radius.min(shape.0.min(shape.1) / 2.0);
+    quad.border = effects.border_width.clamp(0.0, w.min(h) / 2.0);
+    quad.border_rgb = effects.border_rgb;
+    if effects.shadow {
+        let blur = (w.min(h) * 0.05).clamp(6.0, 48.0);
+        let [x, y, _, _] = quad.rect;
+        let (sx, sy) = (x + (w - shape.0) / 2.0, y + (h - shape.1) / 2.0);
+        quads.push(Quad::shadow([sx, sy, shape.0, shape.1], quad.radius, blur, source.opacity * 0.5));
+    }
+}
+
+/// Una tarjeta (chat, alerta) con su sombra.
+pub(super) fn push_card(quads: &mut Vec<Quad>, image: PixelBuffer, rect: [f32; 4], size: f32, opacity: f32, shadow: f32) {
+    let radius = (f64::from(size) * CHAT_RADIUS) as f32;
+    let blur = (size * 0.6).clamp(6.0, 48.0);
+    quads.push(Quad::shadow(rect, radius, blur, shadow * 0.45));
+    quads.push(Quad::plain(Fill::Image(image), rect, FULL_UV, opacity));
 }

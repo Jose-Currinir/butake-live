@@ -1415,10 +1415,7 @@ const PREVIEW_STALE_NS: u64 = 1_500_000_000;
 const PREVIEW_POKE_NS: u64 = 700_000_000;
 
 /// Suavizado de las transiciones (entra y sale despacio).
-pub(super) fn ease(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+pub(super) use super::overlay::ease;
 
 struct RenderInput {
     slot: CaptureSlot,

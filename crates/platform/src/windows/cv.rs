@@ -20,12 +20,14 @@ pub enum Format {
     Bgra,
     /// Sin alfa: el cuarto byte no significa nada (cámaras).
     Bgrx,
+    /// Con alfa premultiplicado (textos, tarjetas e imágenes de archivo).
+    Pbgra,
 }
 
 impl Format {
     fn dxgi(self) -> DXGI_FORMAT {
         match self {
-            Format::Bgra => DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format::Bgra | Format::Pbgra => DXGI_FORMAT_B8G8R8A8_UNORM,
             Format::Bgrx => DXGI_FORMAT_B8G8R8X8_UNORM,
         }
     }
@@ -80,6 +82,17 @@ impl PixelBuffer {
         // SAFETY: descripción válida, sin datos iniciales; salida local.
         unsafe { device.device.CreateTexture2D(&desc, None, Some(&mut texture)) }.ok()?;
         Some(Self(Arc::new(Inner { texture: texture?, width, height, format })))
+    }
+
+    /// Imagen nueva con `data` (`width * 4` bytes por fila). Para lo que se
+    /// prepara en la CPU (textos, tarjetas, imágenes de archivo).
+    pub fn from_pixels(width: u32, height: u32, format: Format, data: &[u8]) -> Option<Self> {
+        if width == 0 || height == 0 || data.len() < width as usize * height as usize * 4 {
+            return None;
+        }
+        let image = Self::create(width, height, format)?;
+        image.upload(data, width as usize * 4);
+        Some(image)
     }
 
     pub fn width(&self) -> u32 {

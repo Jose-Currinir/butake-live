@@ -82,6 +82,9 @@ pub mod d3d;
 #[path = "windows/h264.rs"]
 pub mod h264;
 #[cfg(windows)]
+#[path = "windows/draw.rs"]
+pub mod draw;
+#[cfg(windows)]
 #[path = "windows/render.rs"]
 pub mod render;
 #[cfg(windows)]

@@ -27,8 +27,8 @@ cbuffer Quad : register(b0) {
     float4 uv;       // u0, v0, u1, v1
     float4 color;    // rgb del color sólido; a = opacidad
     float4 shape;    // semiancho, semialto, radio, borde (px de destino)
-    float4 border;   // rgb del borde; a = modo (0 textura, 1 color, 2 textura sin alfa)
-    float4 size;     // ancho y alto del rectángulo (px de destino)
+    float4 border;   // rgb del borde; a = modo (0 textura, 1 color, 2 textura sin alfa, 3 premultiplicada)
+    float4 size;     // ancho y alto del rectángulo (px de destino); z = desenfoque del borde
 };
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
@@ -47,13 +47,17 @@ V vs(uint id : SV_VertexID) {
 float4 ps(V i) : SV_Target {
     // Se muestrea siempre, fuera de cualquier rama (gradientes de la textura).
     float4 sampled = tex.Sample(smp, i.uv);
-    float4 c = border.a < 0.5 ? sampled : (border.a > 1.5 ? float4(sampled.rgb, 1) : float4(color.rgb, 1));
+    float4 c = float4(color.rgb, 1);
+    if (border.a < 0.5) c = sampled;
+    else if (border.a > 2.5) c = float4(sampled.a > 0 ? sampled.rgb / sampled.a : 0, sampled.a);
+    else if (border.a > 1.5) c = float4(sampled.rgb, 1);
     float a = color.a;
-    if (shape.z > 0 || shape.w > 0 || shape.x * 2 < size.x - 0.5 || shape.y * 2 < size.y - 0.5) {
+    if (shape.z > 0 || shape.w > 0 || size.z > 0 || shape.x * 2 < size.x - 0.5 || shape.y * 2 < size.y - 0.5) {
         float2 q = abs(i.local) - shape.xy + shape.z;
         float d = length(max(q, 0)) + min(max(q.x, q.y), 0) - shape.z;
-        a *= saturate(0.5 - d);
-        if (shape.w > 0) {
+        // Sombra: borde difuminado a lo largo de `size.z` píxeles.
+        a *= size.z > 0 ? 1 - smoothstep(-size.z, size.z, d) : saturate(0.5 - d);
+        if (shape.w > 0 && size.z <= 0) {
             c.rgb = lerp(c.rgb, border.rgb, saturate(d + shape.w + 0.5));
             c.a = max(c.a, saturate(d + shape.w + 0.5));
         }
@@ -109,12 +113,32 @@ pub struct Quad {
     pub radius: f32,
     pub border: f32,
     pub border_rgb: u32,
+    /// Difumina el borde de la forma tantos píxeles (sombras); 0 = nítido.
+    pub blur: f32,
 }
 
 impl Quad {
     /// La imagen o el color en `rect`, sin efectos.
     pub fn plain(fill: Fill, rect: [f32; 4], uv: [f32; 4], opacity: f32) -> Self {
-        Self { fill, rect, uv, opacity, shape: (rect[2], rect[3]), radius: 0.0, border: 0.0, border_rgb: 0 }
+        Self { fill, rect, uv, opacity, shape: (rect[2], rect[3]), radius: 0.0, border: 0.0, border_rgb: 0, blur: 0.0 }
+    }
+
+    /// Sombra de una forma de `shape` (ancho, alto, radio) cuya caja está en
+    /// `rect`: negra, difuminada `blur` píxeles y bajada `blur * 0.45`.
+    pub fn shadow(rect: [f32; 4], radius: f32, blur: f32, opacity: f32) -> Self {
+        let [x, y, w, h] = rect;
+        let blur = blur.max(0.5);
+        Self {
+            fill: Fill::Color(0),
+            rect: [x - blur * 1.5, y - blur * 1.5 + blur * 0.45, w + blur * 3.0, h + blur * 3.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            opacity,
+            shape: (w, h),
+            radius,
+            border: 0.0,
+            border_rgb: 0,
+            blur,
+        }
     }
 }
 
@@ -317,7 +341,12 @@ impl Renderer {
                         if d.CreateShaderResourceView(image.texture(), None, Some(&mut srv)).is_err() {
                             continue;
                         }
-                        (if image.format() == Format::Bgrx { 2.0 } else { 0.0 }, [0.0; 3], srv)
+                        let mode = match image.format() {
+                            Format::Bgra => 0.0,
+                            Format::Bgrx => 2.0,
+                            Format::Pbgra => 3.0,
+                        };
+                        (mode, [0.0; 3], srv)
                     }
                 };
                 let constants = Constants {
@@ -326,7 +355,7 @@ impl Renderer {
                     color: [color[0], color[1], color[2], quad.opacity.clamp(0.0, 1.0)],
                     shape: [quad.shape.0 / 2.0, quad.shape.1 / 2.0, quad.radius.min(quad.shape.0.min(quad.shape.1) / 2.0), quad.border],
                     border: { let [r, g, b] = rgb(quad.border_rgb); [r, g, b, mode] },
-                    size: [w, h, 0.0, 0.0],
+                    size: [w, h, quad.blur.max(0.0), 0.0],
                 };
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 if ctx.Map(&self.constants, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_err() {
