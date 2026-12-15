@@ -43,6 +43,7 @@ La app mantiene `#![forbid(unsafe_code)]`: lo de Windows que necesita `unsafe` v
 - **Preview sin copia**: pintar la textura de Direct3D directamente en GPUI.
 - **Codificador con texturas**: hoy el NV12 pasa por memoria; con `IMFDXGIDeviceManager` iría de GPU a GPU.
 - **Firma Authenticode**: el instalador no va firmado, así que SmartScreen avisa la primera vez («Más información» → «Ejecutar de todas formas»). Con un certificado, se firmarían el `.exe` y el instalador con `signtool` antes de publicarlos.
+- **Vídeos girados o con relleno**: los vídeos de móvil grabados en vertical con giro en sus metadatos salen tumbados, y algunos H.264 de 1080p pueden mostrar unas filas de relleno abajo (1088). Se arregla recortándolos en la fuente.
 - **Retardo real del AAC de Microsoft**: se supone un paquete (1024 muestras). Si el audio de una grabación queda desfasado unos 20 ms, es esto (`leading_frames` en `crates/platform/src/windows/aac.rs`).
 
 Para ver los puntos pendientes en el código: `git grep -n "TODO(windows)"`.

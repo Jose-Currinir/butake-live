@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
     ID3D11DeviceContext, ID3D11Multithread,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -49,7 +49,9 @@ pub fn device() -> Option<&'static Device> {
 }
 
 fn create() -> windows::core::Result<Device> {
-    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    // Sin VIDEO_SUPPORT: Media Foundation recibe el NV12 en memoria, y algunos
+    // controladores, máquinas virtuales y escritorios remotos lo rechazan.
+    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     let mut last = None;
     // GPU primero; WARP (CPU) si no hay controlador, para que la app abra igual.
     for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {

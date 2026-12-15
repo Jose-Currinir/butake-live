@@ -2,14 +2,15 @@
 //! en RGB32 (BGRX) por el procesador de vídeo y el audio en float de 32 bits,
 //! a la frecuencia y canales del archivo.
 
-use super::camera::sample_image;
+use super::camera::{current_size, sample_image};
 use super::cv::{BufferPool, Format, PixelBuffer};
 use std::time::Duration;
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaType, IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MFAudioFormat_Float, MFCreateAttributes, MFCreateMediaType,
     MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_RGB32,
 };
@@ -26,6 +27,7 @@ fn unpack(value: u64) -> (u32, u32) {
 }
 
 fn reader(path: &str) -> windows::core::Result<IMFSourceReader> {
+    super::capture::com_init();
     super::aac::startup().map_err(|hr| windows::core::Error::from_hresult(windows::core::HRESULT(hr)))?;
     // SAFETY: atributos propios y una ruta que vive durante la llamada.
     unsafe {
@@ -155,6 +157,15 @@ impl Pass {
             };
             if read.is_err() || flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
                 return None;
+            }
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0
+                && self.size.is_some()
+                && let Some(new) = current_size(&self.reader, VIDEO)
+                && Some(new) != self.size
+            {
+                log::info!("El vídeo cambió de tamaño: {}×{}", new.0, new.1);
+                self.size = Some(new);
+                self.pool = Some(BufferPool::new(new.0, new.1, Format::Bgrx));
             }
             let pts = Duration::from_nanos(time.max(0) as u64 * 100);
             let Some(sample) = sample else {

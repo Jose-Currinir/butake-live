@@ -423,7 +423,13 @@ pub fn install_when_closed(new_app: &Path, app: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    let exe = std::env::current_exe()?;
+    // El que espera y lanza el instalador no puede ejecutarse desde el .exe
+    // instalado: el instalador tiene que sustituirlo. Va una copia junto al
+    // instalador (se borra con esa carpeta al acabar).
+    let stage = new_app.parent().ok_or_else(|| anyhow!("{}", new_app.display()))?;
+    let exe = stage.join("butake-live-updater.exe");
+    std::fs::copy(std::env::current_exe()?, &exe)
+        .context(tr("No se pudo preparar la instalación", "Could not prepare the installation"))?;
     Command::new(exe)
         .arg(FINISH_FLAG)
         .arg(std::process::id().to_string())

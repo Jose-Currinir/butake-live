@@ -146,7 +146,22 @@ pub fn layout(text: &str, font: &Font) -> Option<TextLayout> {
         // SAFETY: cadenas válidas durante la llamada; los objetos COM se cuentan solos.
         unsafe {
             let weight = DWRITE_FONT_WEIGHT(i32::from(font.weight.clamp(100, 950)));
-            let format = [font.family.name(), font.family.fallback()].into_iter().find_map(|name| {
+            // CreateTextFormat acepta familias que no existen (usa otra sin
+            // avisar): se elige la primera que esté instalada.
+            let installed = |name: &str| {
+                let mut collection = None;
+                if f.dwrite.GetSystemFontCollection(&mut collection, false).is_err() {
+                    return true;
+                }
+                let Some(collection) = collection else { return true };
+                let (mut index, mut exists) = (0u32, windows::core::BOOL(0));
+                collection.FindFamilyName(&HSTRING::from(name), &mut index, &mut exists).is_ok() && exists.as_bool()
+            };
+            let family = [font.family.name(), font.family.fallback()]
+                .into_iter()
+                .find(|name| installed(name))
+                .unwrap_or(font.family.fallback());
+            let format = [family].into_iter().find_map(|name| {
                 f.dwrite
                     .CreateTextFormat(
                         &HSTRING::from(name),

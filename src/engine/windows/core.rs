@@ -152,8 +152,9 @@ impl Session {
 /// Instantánea para el hilo del compositor: qué codificar y desde cuándo.
 struct Encoding {
     started: Instant,
-    /// Lienzo, codificador y si es de la emisión (no de la grabación).
-    targets: Vec<(Canvas, Arc<VideoEncoder>, bool)>,
+    /// Lienzo, codificador y, si es de la emisión (no de la grabación), su
+    /// reparto: está en directo mientras tiene emisor.
+    targets: Vec<(Canvas, Arc<VideoEncoder>, Option<Arc<Hub>>)>,
 }
 
 /// Cambio de escena en curso.
@@ -300,7 +301,9 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                 chat: inner.chat_highlight.lock().clone(),
                 messages: inner.chat_messages.lock().clone(),
                 alert: inner.twitch_alert.lock().clone(),
-                live: encoding.as_ref().is_some_and(|e| e.targets.iter().any(|t| t.2)),
+                live: encoding
+                    .as_ref()
+                    .is_some_and(|e| e.targets.iter().any(|t| t.2.as_ref().is_some_and(|h| h.broadcaster.read().is_some()))),
             };
             let twitch = inner.twitch_dests.lock().clone();
             let slots: HashMap<CaptureKey, Arc<FrameSlot>> =
@@ -333,12 +336,14 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                 if let Some(encoding) = &encoding {
                     // Lo que va sólo a Twitch lleva la alerta (salvo las pruebas).
                     let dests: Vec<bool> = twitch.values().filter(|(c, _)| *c == canvas).map(|(_, t)| *t).collect();
-                    let twitch_only = !dests.is_empty() && dests.iter().all(|t| *t);
+                    // Durante una transición no, como en macOS.
+                    let twitch_only = !dests.is_empty() && dests.iter().all(|t| *t) && transition.is_none();
                     let pts_ms = started.saturating_duration_since(encoding.started).as_millis() as u64;
                     let duration_ms = (1000 / u64::from(fps)).max(1);
                     let (mut common, mut with_alert) = (None::<Vec<u8>>, None::<Vec<u8>>);
-                    for (_, encoder, live) in encoding.targets.iter().filter(|(c, _, _)| *c == canvas) {
-                        let alert_image = alert.as_ref().filter(|(_, test)| *live && twitch_only && !test).map(|(image, _)| image);
+                    for (_, encoder, hub) in encoding.targets.iter().filter(|(c, _, _)| *c == canvas) {
+                        let live = hub.as_ref().is_some_and(|h| h.broadcaster.read().is_some());
+                        let alert_image = alert.as_ref().filter(|(_, test)| live && twitch_only && !test).map(|(image, _)| image);
                         let (cache, image) = match alert_image {
                             Some(image) => (&mut with_alert, image),
                             None => (&mut common, &program),
@@ -442,6 +447,10 @@ struct AudioSessions {
     /// Micrófono pedido (`None`: el predeterminado) y su captura.
     mic: Option<(Option<String>, Arc<AudioSession>)>,
     system: Option<Arc<AudioSession>>,
+    /// Lo que pide la configuración. Abrir un dispositivo puede tardar
+    /// segundos: se hace en otro hilo y se instala si aún se quiere.
+    wanted_mic: Option<Option<String>>,
+    wanted_system: bool,
 }
 
 /// Cierra una captura en otro hilo: parar WASAPI puede tardar y no debe
@@ -646,8 +655,18 @@ impl Engine {
         self.inner.active_transition.lock().is_some()
     }
 
+    /// Cambia resolución y fps. Mientras hay emisión o grabación se mantienen
+    /// los del codificador abierto (su tamaño no puede cambiar), como en macOS.
     pub fn set_video(&self, video: &VideoSettings) {
-        *self.inner.video.lock() = video.clone();
+        let live = self.inner.session.lock().is_some() || self.is_streaming() || self.is_recording();
+        let mut current = self.inner.video.lock();
+        let mut next = video.clone();
+        if live {
+            next.width = current.width;
+            next.height = current.height;
+            next.fps = current.fps;
+        }
+        *current = next;
     }
 
     pub fn set_vertical(&self, size: Option<(u32, u32)>) {
@@ -677,27 +696,46 @@ impl Engine {
         mixer.mic.set_voice_processing(audio.voice_processing);
         mixer.system.set_volume(audio.system_volume);
         mixer.system.set_muted(audio.system_muted);
-        let mut sessions = self.inner.audio_sessions.lock();
         let want_mic = audio.mic_enabled.then(|| audio.mic_device.clone());
-        let have_mic = sessions.mic.as_ref().map(|(device, _)| device.clone());
-        if want_mic != have_mic {
+        let mut sessions = self.inner.audio_sessions.lock();
+        if want_mic != sessions.wanted_mic {
+            sessions.wanted_mic = want_mic.clone();
             if let Some((_, old)) = sessions.mic.take() {
                 close_later(old);
             }
             mixer.mic.clear();
-            if let Some(device) = want_mic
-                && let Some(session) = AudioSession::start(AudioSource::Microphone(device.clone()), mixer.mic.clone())
-            {
-                sessions.mic = Some((device, Arc::new(session)));
+            if let Some(device) = want_mic {
+                let inner = self.inner.clone();
+                platform::process::spawn_detached("butake-live-open-mic", move || {
+                    let opened = AudioSession::start(AudioSource::Microphone(device.clone()), inner.mixer.mic.clone());
+                    let Some(opened) = opened.map(Arc::new) else { return };
+                    let mut sessions = inner.audio_sessions.lock();
+                    if sessions.wanted_mic.as_ref() == Some(&device) && sessions.mic.is_none() {
+                        sessions.mic = Some((device, opened));
+                    } else {
+                        close_later(opened);
+                    }
+                });
             }
         }
-        if audio.system_enabled != sessions.system.is_some() {
+        if audio.system_enabled != sessions.wanted_system {
+            sessions.wanted_system = audio.system_enabled;
             if let Some(old) = sessions.system.take() {
                 close_later(old);
             }
             mixer.system.clear();
             if audio.system_enabled {
-                sessions.system = AudioSession::start(AudioSource::System, mixer.system.clone()).map(Arc::new);
+                let inner = self.inner.clone();
+                platform::process::spawn_detached("butake-live-open-system-audio", move || {
+                    let opened = AudioSession::start(AudioSource::System, inner.mixer.system.clone());
+                    let Some(opened) = opened.map(Arc::new) else { return };
+                    let mut sessions = inner.audio_sessions.lock();
+                    if sessions.wanted_system && sessions.system.is_none() {
+                        sessions.system = Some(opened);
+                    } else {
+                        close_later(opened);
+                    }
+                });
             }
         }
     }
@@ -715,29 +753,52 @@ impl Engine {
         if let Some((device, session)) = mic
             && session.needs_restart(follow_default)
         {
-            let mut sessions = self.inner.audio_sessions.lock();
-            if sessions.mic.as_ref().is_some_and(|(_, cur)| Arc::ptr_eq(cur, &session)) {
-                log::info!("Reabriendo el micrófono ({})", device.as_deref().unwrap_or("predeterminado del sistema"));
-                if let Some((_, old)) = sessions.mic.take() {
-                    close_later(old);
+            // Se suelta la vieja y se abre la nueva fuera del cerrojo (puede
+            // tardar segundos); se instala si nadie cambió el micrófono mientras.
+            let current = {
+                let mut sessions = self.inner.audio_sessions.lock();
+                let current = sessions.mic.as_ref().is_some_and(|(_, cur)| Arc::ptr_eq(cur, &session));
+                if current {
+                    log::info!("Reabriendo el micrófono ({})", device.as_deref().unwrap_or("predeterminado del sistema"));
+                    if let Some((_, old)) = sessions.mic.take() {
+                        close_later(old);
+                    }
+                    mixer.mic.clear();
                 }
-                mixer.mic.clear();
-                if let Some(fresh) = AudioSession::start(AudioSource::Microphone(device.clone()), mixer.mic.clone()) {
-                    sessions.mic = Some((device, Arc::new(fresh)));
+                current
+            };
+            if current && let Some(fresh) = AudioSession::start(AudioSource::Microphone(device.clone()), mixer.mic.clone()) {
+                let fresh = Arc::new(fresh);
+                let mut sessions = self.inner.audio_sessions.lock();
+                if sessions.wanted_mic.as_ref() == Some(&device) && sessions.mic.is_none() {
+                    sessions.mic = Some((device, fresh));
+                } else {
+                    close_later(fresh);
                 }
             }
         }
         if let Some(session) = system
             && session.needs_restart(follow_default)
         {
-            let mut sessions = self.inner.audio_sessions.lock();
-            if sessions.system.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &session)) {
-                log::info!("Reabriendo el audio del sistema");
-                if let Some(old) = sessions.system.take() {
-                    close_later(old);
+            let current = {
+                let mut sessions = self.inner.audio_sessions.lock();
+                let current = sessions.system.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &session));
+                if current {
+                    log::info!("Reabriendo el audio del sistema");
+                    if let Some(old) = sessions.system.take() {
+                        close_later(old);
+                    }
+                    mixer.system.clear();
                 }
-                mixer.system.clear();
-                sessions.system = AudioSession::start(AudioSource::System, mixer.system.clone()).map(Arc::new);
+                current
+            };
+            if current && let Some(fresh) = AudioSession::start(AudioSource::System, mixer.system.clone()).map(Arc::new) {
+                let mut sessions = self.inner.audio_sessions.lock();
+                if sessions.wanted_system && sessions.system.is_none() {
+                    sessions.system = Some(fresh);
+                } else {
+                    close_later(fresh);
+                }
             }
         }
     }
@@ -826,15 +887,14 @@ impl Engine {
     /// Publica para el hilo del compositor qué codificar.
     fn publish_encoding(&self, session: Option<&Session>) {
         *self.inner.encoding.lock() = session.map(|s| {
-            let mut targets: Vec<(Canvas, Arc<VideoEncoder>, bool)> = Vec::new();
+            let mut targets: Vec<(Canvas, Arc<VideoEncoder>, Option<Arc<Hub>>)> = Vec::new();
             for (i, pipeline) in s.pipelines.iter().enumerate() {
                 if let Some(p) = pipeline {
-                    let live = p.hub.broadcaster.read().is_some();
-                    targets.push((if i == 0 { Canvas::Main } else { Canvas::Vertical }, p.encoder.clone(), live));
+                    targets.push((if i == 0 { Canvas::Main } else { Canvas::Vertical }, p.encoder.clone(), Some(p.hub.clone())));
                 }
             }
             if let Some(p) = &s.recording {
-                targets.push((Canvas::Main, p.encoder.clone(), false));
+                targets.push((Canvas::Main, p.encoder.clone(), None));
             }
             Arc::new(Encoding { started: s.started, targets })
         });
@@ -1254,8 +1314,12 @@ impl Engine {
         self.stop_stream();
         self.stop_record();
         self.inner.stop.store(true, Ordering::Relaxed);
-        self.inner.captures.lock().clear();
+        // Cerrar una cámara espera a su lectura: en otro hilo, para que salir no se cuelgue.
+        let captures = std::mem::take(&mut *self.inner.captures.lock());
+        platform::process::spawn_detached("butake-live-close-captures", move || drop(captures));
         let mut sessions = self.inner.audio_sessions.lock();
+        sessions.wanted_mic = None;
+        sessions.wanted_system = false;
         sessions.mic = None;
         sessions.system = None;
         drop(sessions);

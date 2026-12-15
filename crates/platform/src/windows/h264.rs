@@ -84,6 +84,8 @@ pub struct H264Encoder {
     hardware: bool,
     failed: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
+    /// Bytes de un fotograma NV12 del tamaño configurado.
+    frame_bytes: usize,
 }
 
 impl H264Encoder {
@@ -93,6 +95,7 @@ impl H264Encoder {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, bool), String>>();
         let failed = Arc::new(AtomicBool::new(false));
         let thread_failed = failed.clone();
+        let frame_bytes = cfg.width as usize * cfg.height as usize * 3 / 2;
         let cfg = cfg.clone();
         let thread = std::thread::Builder::new()
             .name("butake-live-h264".into())
@@ -120,7 +123,7 @@ impl H264Encoder {
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok((name, hardware))) => {
                 log::info!("Codificador H.264: {name} ({})", if hardware { "hardware" } else { "software" });
-                Ok(Self { tx: Some(tx), thread: Some(thread), name, hardware, failed, dropped: Arc::default() })
+                Ok(Self { tx: Some(tx), thread: Some(thread), name, hardware, failed, dropped: Arc::default(), frame_bytes })
             }
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -134,6 +137,11 @@ impl H264Encoder {
     /// descartó porque la cola estaba llena o el codificador falló.
     pub fn submit(&self, nv12: Vec<u8>, pts: i64, duration: i64, keyframe: bool) -> bool {
         let Some(tx) = &self.tx else { return false };
+        // Otro tamaño haría leer al MFT fuera del búfer.
+        if nv12.len() != self.frame_bytes {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         match tx.try_send(Command::Frame { nv12, pts, duration, keyframe }) {
             Ok(()) => true,
             Err(_) => {
@@ -258,6 +266,7 @@ impl Mft {
     }
 
     fn configure(activate: IMFActivate, name: String, cfg: &H264Config) -> Result<Self, String> {
+        let release = activate.clone();
         let setup = || -> windows::core::Result<Mft> {
             // SAFETY: objetos de Media Foundation de este hilo; las cadenas y
             // los tipos se crean aquí y viven mientras se usan.
@@ -333,7 +342,14 @@ impl Mft {
                 })
             }
         };
-        setup().map_err(|e| e.to_string())
+        // Si falla a medias, el MFT activado se suelta (en la GPU las
+        // sesiones de NVENC, AMF o Quick Sync son pocas).
+        setup().map_err(|e| {
+            // SAFETY: liberar el objeto de un activador es válido aunque no
+            // llegara a activarse.
+            let _ = unsafe { release.ShutdownObject() };
+            e.to_string()
+        })
     }
 
     fn set_bitrate(&self, kbps: u32) {
@@ -468,8 +484,12 @@ impl Mft {
                 match rx.try_recv() {
                     Ok(Command::Bitrate(kbps)) => self.set_bitrate(kbps),
                     Ok(Command::Frame { nv12, pts, duration, keyframe }) => {
-                        if pending.len() >= QUEUE {
-                            pending.pop_front();
+                        // Si se descarta el que pedía keyframe, lo pide el siguiente.
+                        let mut keyframe = keyframe;
+                        if pending.len() >= QUEUE
+                            && let Some(dropped) = pending.pop_front()
+                        {
+                            keyframe |= dropped.3;
                         }
                         pending.push_back((nv12, pts, duration, keyframe));
                     }

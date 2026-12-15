@@ -11,11 +11,11 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFActivate, IMFSample, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    IMF2DBuffer2, IMFActivate, IMFSample, MF2DBuffer_LockFlags_Read, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFCreateAttributes, MFCreateMediaType,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFCreateAttributes, MFCreateMediaType,
     MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -225,7 +225,8 @@ fn open(id: &str) -> Result<Reader, String> {
 }
 
 fn read_loop(reader: &Reader, sink: &FrameSink, stop: &AtomicBool) -> windows::core::Result<()> {
-    let pool = BufferPool::new(reader.width, reader.height, Format::Bgrx);
+    let mut size = (reader.width, reader.height);
+    let mut pool = BufferPool::new(size.0, size.1, Format::Bgrx);
     // Filas al derecho cuando la imagen viene de abajo arriba (paso negativo).
     let mut flipped = Vec::new();
     while !stop.load(Ordering::Relaxed) {
@@ -236,6 +237,14 @@ fn read_loop(reader: &Reader, sink: &FrameSink, stop: &AtomicBool) -> windows::c
         if flags & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
             return Err(windows::core::Error::empty());
         }
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0
+            && let Some(new) = current_size(&reader.reader, VIDEO_STREAM)
+            && new != size
+        {
+            log::info!("La cámara cambió de formato: {}×{}", new.0, new.1);
+            size = new;
+            pool = BufferPool::new(size.0, size.1, Format::Bgrx);
+        }
         let Some(sample) = sample else { continue };
         let stride = || {
             // SAFETY: lectura de un atributo del tipo actual.
@@ -243,12 +252,19 @@ fn read_loop(reader: &Reader, sink: &FrameSink, stop: &AtomicBool) -> windows::c
                 .ok()
                 .map(|s| s as i32)
         };
-        let Some(image) = sample_image(&sample, (reader.width, reader.height), &pool, &mut flipped, stride)? else {
+        let Some(image) = sample_image(&sample, size, &pool, &mut flipped, stride)? else {
             continue;
         };
         sink(image);
     }
     Ok(())
+}
+
+/// Tamaño del fotograma del tipo actual de `stream` (tras un cambio de formato).
+pub(crate) fn current_size(reader: &IMFSourceReader, stream: u32) -> Option<(u32, u32)> {
+    // SAFETY: lectura de un atributo del tipo actual.
+    let packed = unsafe { reader.GetCurrentMediaType(stream).and_then(|t| t.GetUINT64(&MF_MT_FRAME_SIZE)) }.ok()?;
+    Some(unpack(packed)).filter(|(w, h)| *w > 0 && *h > 0)
 }
 
 /// Copia un fotograma RGB32 de Media Foundation a una imagen de `pool`. Si la
@@ -267,22 +283,38 @@ pub(crate) fn sample_image(
     // se leen como mucho `h` filas de `|pitch|` bytes, lo que el búfer declara.
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer()?;
-        if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>() {
-            let mut scan0 = std::ptr::null_mut();
-            let mut pitch = 0i32;
-            buffer2d.Lock2D(&mut scan0, &mut pitch)?;
-            if pitch >= row as i32 {
-                let data = std::slice::from_raw_parts(scan0, pitch as usize * (h - 1) + row);
-                image.upload(data, pitch as usize);
-            } else if pitch < 0 {
-                flipped.resize(row * h, 0);
-                for y in 0..h {
-                    let src = scan0.offset(y as isize * pitch as isize);
-                    std::ptr::copy_nonoverlapping(src, flipped.as_mut_ptr().add(y * row), row);
+        // IMF2DBuffer2 dice también dónde acaba el búfer: cada fila se comprueba
+        // antes de leerla (si cambió el formato, el fotograma se salta). Sin él,
+        // se lee como búfer plano, que trae su longitud.
+        if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer2>() {
+            let (mut scan0, mut start) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let (mut pitch, mut length) = (0i32, 0u32);
+            buffer2d.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut length)?;
+            let all = std::slice::from_raw_parts(start as *const u8, length as usize);
+            let first = scan0 as usize - start as usize;
+            let row_at = |y: usize| -> Option<&[u8]> {
+                let offset = first as isize + y as isize * pitch as isize;
+                let offset = usize::try_from(offset).ok()?;
+                all.get(offset..offset.checked_add(row)?)
+            };
+            let fits = pitch.unsigned_abs() as usize >= row && h > 0 && row_at(0).is_some() && row_at(h - 1).is_some();
+            if fits {
+                if pitch > 0 {
+                    image.upload(&all[first..first + pitch as usize * (h - 1) + row], pitch as usize);
+                } else {
+                    flipped.resize(row * h, 0);
+                    for y in 0..h {
+                        if let Some(line) = row_at(y) {
+                            flipped[y * row..(y + 1) * row].copy_from_slice(line);
+                        }
+                    }
+                    image.upload(flipped, row);
                 }
-                image.upload(flipped, row);
             }
             let _ = buffer2d.Unlock2D();
+            if !fits {
+                return Ok(None);
+            }
         } else {
             let mut data = std::ptr::null_mut();
             let mut len = 0u32;

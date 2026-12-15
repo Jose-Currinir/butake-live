@@ -224,6 +224,8 @@ impl Compositor {
         mut frame_for: impl FnMut(&SourceKind) -> Option<PixelBuffer>,
     ) -> Vec<Quad> {
         let now_ms = self.now_ms;
+        // En una transición se componen dos escenas: la alerta es la de la última.
+        self.alert.quads.clear();
         let mut quads = Vec::with_capacity(scene.sources.len() + 4);
         for source in &scene.sources {
             self.seen.push(source.id);
