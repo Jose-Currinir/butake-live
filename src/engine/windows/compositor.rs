@@ -190,14 +190,16 @@ impl Compositor {
     ) -> Option<PixelBuffer> {
         let chat = matches!(detail, Detail::Chat(..));
         let entries = self.cache.entry(source.id).or_default();
-        entries.retain(|e| e.kind == source.kind);
+        // Otra versión de la fuente (texto o estilo cambiado): la última
+        // imagen lista se queda para verse hasta que esté la nueva.
+        entries.retain(|e| e.kind == source.kind || (!chat && e.loading.is_none() && e.image.is_some()));
         let previous = |entries: &[Cached]| {
             if chat {
                 return None;
             }
             entries.iter().rev().find(|e| e.loading.is_none() && e.image.is_some()).and_then(|e| e.image.clone())
         };
-        if let Some(i) = entries.iter().position(|e| e.detail == detail) {
+        if let Some(i) = entries.iter().position(|e| e.kind == source.kind && e.detail == detail) {
             if let Some(rx) = &entries[i].loading {
                 match rx.try_recv() {
                     Ok(bitmap) => {
@@ -448,13 +450,23 @@ impl Compositor {
 
     /// Escala `program` al tamaño del preview y lo lee a la memoria sin
     /// esperar a la GPU: devuelve el de uno o dos ciclos antes, si hay.
-    pub fn render_preview(&mut self, program: &PixelBuffer, size: (u32, u32), seq: u64, cycle: u64) -> Option<PreviewImage> {
+    /// `last`: la escena se ha quedado quieta y no habrá más lecturas; lo
+    /// pendiente se lee ya, esperando a la GPU.
+    pub fn render_preview(
+        &mut self,
+        program: &PixelBuffer,
+        size: (u32, u32),
+        seq: u64,
+        cycle: u64,
+        last: bool,
+    ) -> Option<PreviewImage> {
         let (pw, ph) = (size.0.max(2), size.1.max(2));
         let target = pool_for(&mut self.preview, (pw, ph))?;
         let quad = Quad::plain(Fill::Image(program.clone()), [0.0, 0.0, pw as f32, ph as f32], FULL_UV, 1.0);
         self.renderer.render(&target, 0x000000, &[quad]);
         let mut bgra = Vec::new();
-        let seq = self.renderer.read_async(READ_PREVIEW, &target, seq, cycle, &mut bgra)?;
+        let read = self.renderer.read_async(READ_PREVIEW, &target, seq, cycle, &mut bgra);
+        let seq = if last { self.renderer.flush_readback(READ_PREVIEW, &mut bgra).or(read) } else { read }?;
         Some(PreviewImage { width: pw, height: ph, bgra: std::sync::Mutex::new(bgra), seq })
     }
 

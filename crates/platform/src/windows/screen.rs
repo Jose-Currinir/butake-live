@@ -141,6 +141,34 @@ struct State {
     buffers: Option<BufferPool>,
     /// Cuándo toca el siguiente frame (rejilla de `fps`).
     due: Option<Instant>,
+    /// Llegada del frame anterior y separación típica entre frames del monitor.
+    last: Option<Instant>,
+    period: Option<Duration>,
+}
+
+impl State {
+    /// Margen para aceptar un frame antes de su hora: menos de media
+    /// separación entre frames, para que entre dos candidatos no haya empate
+    /// (a 30 fps en 60 Hz llegan justo a media rejilla).
+    fn tolerance(&mut self, now: Instant, interval: Duration) -> Duration {
+        if let Some(last) = self.last {
+            let gap = now.saturating_duration_since(last).min(interval);
+            self.period = Some(match self.period {
+                Some(p) if gap >= p => p + (gap - p) / 16,
+                _ => gap,
+            });
+        }
+        self.last = Some(now);
+        let period = self.period.unwrap_or(interval);
+        (interval / 4).min(period * 2 / 5)
+    }
+
+    /// La siguiente hora de la rejilla; si se quedó atrás (pantalla quieta),
+    /// vuelve a empezar desde ahora.
+    fn advance(&mut self, now: Instant, interval: Duration) {
+        let next = self.due.map_or(now + interval, |due| due + interval);
+        self.due = Some(if next <= now { now + interval } else { next });
+    }
 }
 
 impl ScreenCapture {
@@ -171,7 +199,7 @@ impl ScreenCapture {
         // Windows 11 24H2 en adelante: el propio Windows no produce más frames
         // de los pedidos. Antes no existe y se descartan aquí.
         let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: (interval.as_nanos() / 100) as i64 * 9 / 10 });
-        let state = Mutex::new(State { size, buffers: None, due: None });
+        let state = Mutex::new(State { size, buffers: None, due: None, last: None, period: None });
         pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
             let Ok(pool) = pool.ok() else { return Ok(()) };
             let frame = pool.TryGetNextFrame()?;
@@ -180,7 +208,8 @@ impl ScreenCapture {
             // Se acepta el primer frame que llega cerca de su hora en la rejilla:
             // contar desde el último aceptado perdería frames en monitores de
             // 144 Hz (a 60 fps saldrían unos 48).
-            if state.due.is_some_and(|due| now + interval / 4 < due) {
+            let tolerance = state.tolerance(now, interval);
+            if state.due.is_some_and(|due| now + tolerance < due) {
                 return frame.Close();
             }
             let content = frame.ContentSize()?;
@@ -206,8 +235,7 @@ impl ScreenCapture {
                 }
                 if let Some(image) = state.buffers.as_ref().and_then(BufferPool::get) {
                     image.copy_from(&texture);
-                    // Si se quedó atrás (pantalla quieta), la rejilla sigue desde ahora.
-                    state.due = Some(state.due.map_or(now, |due| due + interval).max(now + interval * 3 / 4));
+                    state.advance(now, interval);
                     drop(state);
                     sink(image);
                 }

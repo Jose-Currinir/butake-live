@@ -50,6 +50,13 @@ impl Device {
         }
         ContextLock(self.multithread.as_ref())
     }
+
+    /// El motivo si Windows retiró el dispositivo (el controlador de la GPU se
+    /// reinició o se actualizó). Después todo lo que se dibuja con él falla.
+    pub fn removed_reason(&self) -> Option<String> {
+        // SAFETY: consulta sin efectos sobre un dispositivo válido.
+        unsafe { self.device.GetDeviceRemovedReason() }.err().map(|e| e.to_string())
+    }
 }
 
 // SAFETY: el dispositivo se crea con la protección multihilo activada

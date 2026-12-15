@@ -260,6 +260,17 @@ impl Readback {
         result
     }
 
+    /// Lee lo último que se copió, esperando a la GPU si hace falta, y vacía
+    /// el anillo (lo anterior ya no se quiere).
+    fn flush(&mut self, out: &mut Vec<u8>) -> Option<u64> {
+        let newest = (0..READBACK_DEPTH).filter(|&i| self.slots[i].1.is_some()).max_by_key(|&i| self.slots[i].1)?;
+        let result = self.read(newest, true, out);
+        for slot in &mut self.slots {
+            slot.1 = None;
+        }
+        result
+    }
+
     /// Lee el hueco `index`. Sin `wait`, si la GPU aún no acabó, no hace nada.
     fn read(&mut self, index: usize, wait: bool, out: &mut Vec<u8>) -> Option<u64> {
         let device = d3d::device()?;
@@ -584,6 +595,12 @@ impl Renderer {
         };
         let ring = self.ring(key, layout)?;
         ring.feed(&[&y, &uv], tag, cycle, out)
+    }
+
+    /// Lo último pendiente de `key`, esperando a la GPU: para que la última
+    /// imagen de una escena que se queda quieta no se pierda en el anillo.
+    pub fn flush_readback(&mut self, key: u32, out: &mut Vec<u8>) -> Option<u64> {
+        self.readbacks.get_mut(&key)?.flush(out)
     }
 
     /// Suelta las texturas de lectura de `key`.

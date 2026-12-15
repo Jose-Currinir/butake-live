@@ -17,7 +17,7 @@ Para iniciar sesión con Twitch y YouTube, la compilación necesita las credenci
 
 1. Ejecuta el instalador. SmartScreen avisará porque no va firmado: «Más información» → «Ejecutar de todas formas». **Esperado**: no pide permisos de administrador y está en español.
 2. Abre Butake Live desde el menú Inicio. **Esperado**: ventana con el icono naranja, sin ventana de consola.
-3. Menú → Acerca de. **Esperado**: «Based on Midulive by midudev» con el enlace.
+3. Pulsa «Butake Live» arriba a la izquierda → Acerca de. **Esperado**: «Based on Midulive by midudev» con el enlace. En el mismo menú, «Buscar actualizaciones…» responde.
 4. Cierra y vuelve a abrir. **Esperado**: conserva el tamaño de la ventana y los ajustes.
 
 ## 2. Audio
@@ -35,6 +35,8 @@ Para iniciar sesión con Twitch y YouTube, la compilación necesita las credenci
 3. Añade una «Captura de ventana» de, por ejemplo, el Bloc de notas. Escribe en él. **Esperado**: se ve al momento. Cierra el Bloc de notas y vuelve a abrirlo: **esperado** que la fuente se recupere sola en unos segundos.
 4. Crea una segunda escena y cambia entre ellas con la transición (el botón «Transición al cambiar de escena», junto a las escenas) en «Fundido» y luego en «Fundido a negro». **Esperado**: el cambio se ve suave en el preview.
 5. Si tienes dos monitores, prueba los dos.
+6. Mantén pulsado Ctrl. **Esperado**: junto a las escenas sale «Ctrl+1», «Ctrl+2»…; Ctrl+2 cambia a la segunda escena.
+7. Con un destino activo, pulsa el botón del globo de la barra superior. **Esperado**: se abren sus páginas (por ejemplo el panel de Twitch) en tu navegador predeterminado.
 
 ## 4. Cámara, imagen, vídeo y textos
 
@@ -42,7 +44,7 @@ Para iniciar sesión con Twitch y YouTube, la compilación necesita las credenci
 2. Dale forma de círculo y borde. **Esperado**: se ve recortada y con borde.
 3. Añade una imagen PNG con transparencia. **Esperado**: los bordes transparentes no salen negros.
 4. Añade un vídeo `.mp4` con sonido. **Esperado**: se reproduce en bucle, suena (vúmetro), y al silenciarlo deja de sonar. Desactiva el bucle: **esperado** que se quede en el último fotograma.
-5. Añade un texto con un emoji (🔥). **Esperado**: el emoji sale en color.
+5. Añade un texto con un emoji (🔥). **Esperado**: el emoji sale en color. Edita el texto letra a letra. **Esperado**: no parpadea ni desaparece mientras escribes.
 6. Añade una cuenta atrás de 1 minuto. **Esperado**: los números no «bailan» al cambiar.
 7. Activa la sombra en alguna fuente. **Esperado**: sombra suave debajo.
 8. Añade un vídeo grabado con el móvil en vertical. **Esperado**: sale derecho (no tumbado) y con la proporción vertical. Un vídeo 1080p grabado con otra app no muestra una franja verde o negra abajo.
@@ -58,7 +60,7 @@ Para iniciar sesión con Twitch y YouTube, la compilación necesita las credenci
 
 1. Ajustes → Grabación: elige una carpeta. Pulsa «Grabar» durante 30 segundos con pantalla, cámara y micrófono.
 2. Abre el MP4 con la app Fotos o VLC. **Esperado**: imagen fluida, audio sincronizado con la imagen (aplaude delante de la cámara), duración correcta.
-3. Al final de la grabación, haz algo visible justo antes de pararla (por ejemplo, levanta la mano y pulsa «Detener» enseguida). **Esperado**: el gesto sale en el MP4.
+3. Al final de la grabación, haz algo visible justo antes de pararla (por ejemplo, levanta la mano y pulsa «Detener» enseguida). **Esperado**: el gesto sale en el MP4, y la interfaz no se congela al pulsar «Detener».
 4. Busca en el registro la línea «Codificador H.264: …» y apunta qué codificador usó (NVIDIA, AMD, Intel o el de Microsoft por software).
 
 ## 7. Emitir
@@ -74,12 +76,13 @@ Para iniciar sesión con Twitch y YouTube, la compilación necesita las credenci
 ## 8. Ratón, rendimiento y sistema
 
 1. Ajustes → General → Botones del ratón: asigna el botón «atrás» del ratón a una escena. **Esperado**: funciona con la app en segundo plano y ese botón deja de ir «atrás» en el navegador mientras está asignado.
-2. Abre el panel de rendimiento. **Esperado**: muestra el uso de GPU (parecido al del Administrador de tareas), CPU, núcleos y la versión de Windows («Windows 11 Pro 24H2 (26100.xxxx)» o similar).
-3. Con 1080p a 60 fps emitiendo, mira el Administrador de tareas. Apunta CPU y GPU de Butake Live.
-4. En el panel de rendimiento, mira los fps y los fotogramas retrasados. **Esperado**: fps cerca de 60 y retrasados en 0 o casi. Si tu monitor es de 120 o 144 Hz, captura esa pantalla y confirma que siguen cerca de 60.
-5. Con una escena quieta (solo una imagen y un texto) y sin emitir, mira el uso de GPU. **Esperado**: muy bajo, porque no se vuelve a dibujar lo que no cambia.
-6. Emite o graba 15 minutos sin tocar el equipo. **Esperado**: Windows no se suspende ni apaga la pantalla mientras tanto; al parar, vuelve a hacerlo con normalidad.
-7. Emite mientras juegas a algo exigente. **Esperado**: la emisión sigue fluida (si no, apunta los fotogramas retrasados).
+2. Abre el panel de rendimiento. **Esperado**: muestra el uso de GPU (parecido al del Administrador de tareas), CPU, núcleos y la versión de Windows («Windows 11 Pro 24H2 (26100.xxxx)» o similar). En el panel de GPU, «Composición» dice «Direct3D 11 · » y el nombre de tu tarjeta, y la codificación dice «Media Foundation H.264».
+3. Con un monitor de 60 Hz, pon el vídeo a 30 fps y captura una pantalla con algo en movimiento (un vídeo de YouTube). Graba 20 segundos. **Esperado**: movimiento parejo, sin saltitos irregulares.
+4. Con 1080p a 60 fps emitiendo, mira el Administrador de tareas. Apunta CPU y GPU de Butake Live.
+5. En el panel de rendimiento, mira los fps y los fotogramas retrasados. **Esperado**: fps cerca de 60 y retrasados en 0 o casi. Si tu monitor es de 120 o 144 Hz, captura esa pantalla y confirma que siguen cerca de 60.
+6. Con una escena quieta (solo una imagen y un texto) y sin emitir, mira el uso de GPU. **Esperado**: muy bajo, porque no se vuelve a dibujar lo que no cambia.
+7. Emite o graba 15 minutos sin tocar el equipo. **Esperado**: Windows no se suspende ni apaga la pantalla mientras tanto; al parar, vuelve a hacerlo con normalidad.
+8. Emite mientras juegas a algo exigente. **Esperado**: la emisión sigue fluida (si no, apunta los fotogramas retrasados).
 
 ## 9. Desinstalar
 
@@ -88,4 +91,4 @@ Para iniciar sesión con Twitch y YouTube, la compilación necesita las credenci
 
 ## Qué no probar (aún no existe en Windows)
 
-Páginas web como fuente, quitar el fondo de la cámara, Twitch Enhanced Broadcasting y HEVC. Ver «Qué no hace todavía» en [WINDOWS.md](WINDOWS.md).
+Páginas web como fuente, quitar el fondo de la cámara, Twitch Enhanced Broadcasting, HEVC y ocultar las notificaciones en la captura (no se ofrecen en Windows). Ver «Qué no hace todavía» en [WINDOWS.md](WINDOWS.md).

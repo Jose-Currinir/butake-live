@@ -237,7 +237,11 @@ impl Destination {
 
     /// Usa Enhanced Broadcasting (sólo Twitch, en el lienzo principal).
     pub fn uses_enhanced(&self, config: &Config) -> bool {
-        self.platform == Platform::Twitch && self.enhanced && config.dest_canvas(self) == Canvas::Main
+        // En Windows aún no: esos destinos van por RTMP normal.
+        cfg!(target_os = "macos")
+            && self.platform == Platform::Twitch
+            && self.enhanced
+            && config.dest_canvas(self) == Canvas::Main
     }
 
     pub fn is_configured(&self) -> bool {
@@ -263,8 +267,12 @@ pub enum EncoderKind {
 }
 
 impl EncoderKind {
+    #[cfg(target_os = "macos")]
     pub const ALL: [EncoderKind; 3] =
         [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
+    /// En Windows aún no hay HEVC: sólo se ofrece H.264.
+    #[cfg(not(target_os = "macos"))]
+    pub const ALL: [EncoderKind; 2] = [EncoderKind::H264Hardware, EncoderKind::H264Software];
 
     #[cfg(target_os = "macos")]
     pub fn label(self) -> &'static str {
@@ -384,7 +392,10 @@ pub enum RecordCodec {
 }
 
 impl RecordCodec {
+    #[cfg(target_os = "macos")]
     pub const ALL: [RecordCodec; 2] = [RecordCodec::Hevc, RecordCodec::H264];
+    #[cfg(not(target_os = "macos"))]
+    pub const ALL: [RecordCodec; 1] = [RecordCodec::H264];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -548,7 +559,7 @@ impl Default for OutputSettings {
             audio_bitrate_kbps: 160,
             record_dir,
             record_quality: RecordQuality::High,
-            record_codec: RecordCodec::Hevc,
+            record_codec: if cfg!(target_os = "macos") { RecordCodec::Hevc } else { RecordCodec::H264 },
             auto_reconnect: true,
             // ≈10 minutos de reintentos (ver `output::retry_delay`).
             max_reconnect_attempts: 60,
@@ -1911,6 +1922,15 @@ impl Config {
 
     /// Garantiza invariantes: al menos una escena, valores finitos y una escena activa válida.
     pub fn normalize(&mut self) {
+        // Configuraciones traídas de un Mac: en Windows no hay HEVC todavía.
+        if cfg!(not(target_os = "macos")) {
+            if self.output.encoder == EncoderKind::HevcHardware {
+                self.output.encoder = EncoderKind::H264Hardware;
+            }
+            if self.output.record_codec == RecordCodec::Hevc {
+                self.output.record_codec = RecordCodec::H264;
+            }
+        }
         fn finite_clamp(v: f32, default: f32, min: f32, max: f32) -> f32 {
             if v.is_finite() { v.clamp(min, max) } else { default }
         }

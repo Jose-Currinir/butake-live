@@ -214,8 +214,10 @@ impl H264Encoder {
 }
 
 impl Drop for H264Encoder {
+    /// Sin esperar: el hilo vacía el codificador por su cuenta. Soltarlo
+    /// suele ocurrir con candados del motor tomados.
     fn drop(&mut self) {
-        self.finish();
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 

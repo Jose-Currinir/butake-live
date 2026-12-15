@@ -16,6 +16,9 @@ pub enum Renderer {
     Pending,
     /// Compone en la GPU con este dispositivo.
     Metal { name: String, registry_id: u64 },
+    /// Compone con Direct3D 11 en este adaptador (Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Direct3D { name: String },
     /// No se pudo crear el dispositivo Metal o compilar los shaders.
     Failed,
 }
@@ -159,8 +162,8 @@ pub fn diagnose(
             title: tr("La composición no tiene GPU", "Compositing has no GPU").into(),
             why: if cfg!(windows) {
                 tr(
-                    "No se pudo crear el dispositivo Direct3D 11 del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.",
-                    "Could not create the compositor's Direct3D 11 device: the scene is not composited and the preview, stream and recording get no picture.",
+                    "No se pudo crear el dispositivo Direct3D 11 del compositor, o el controlador de la GPU se reinició: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen. Cierra y vuelve a abrir Butake Live.",
+                    "Could not create the compositor's Direct3D 11 device, or the GPU driver restarted: the scene is not composited and the preview, stream and recording get no picture. Quit and reopen Butake Live.",
                 )
             } else {
                 tr(

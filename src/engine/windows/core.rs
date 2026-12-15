@@ -17,7 +17,7 @@
 use super::audio::{Mixer, SAMPLE_RATE};
 use super::flv::{self, StreamInfo};
 use super::governor::{ADAPT_INTERVAL, Governor};
-use super::gpu::EncoderStatus;
+use super::gpu::{EncoderStatus, GpuSampler, Renderer};
 use super::hub::{AudioFanout, Hub};
 use super::output::{BroadcastOptions, Broadcaster, OutputWorkers};
 use super::recorder::Recorder;
@@ -29,7 +29,7 @@ use super::overlay::ease;
 use platform::render::{Fill, Quad};
 use super::devices::{AudioSession, VideoSession};
 use super::media::VideoControl;
-use super::stats::{FrameHealth, Levels, Stats};
+use super::stats::{CanvasBitrate, FrameHealth, Levels, Stats};
 use super::sys::PixelBuffer;
 use platform::capture::AudioSource;
 use crate::config::{
@@ -47,6 +47,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Si la interfaz no pinta el preview en este tiempo, se da por oculto.
 const PREVIEW_STALE_NS: u64 = 1_500_000_000;
+/// Cada cuánto se avisa a la interfaz mientras nadie pinta el preview.
+const PREVIEW_POKE: Duration = Duration::from_millis(700);
 
 fn ix(canvas: Canvas) -> usize {
     match canvas {
@@ -74,6 +76,10 @@ struct Inner {
     /// Lienzos que la interfaz muestra (el vertical sólo si está a la vista).
     preview_canvases: Mutex<Vec<Canvas>>,
     previews: Mutex<[Option<Arc<PreviewImage>>; 2]>,
+    /// Dispositivo con el que compone el compositor y muestreo del uso de GPU.
+    renderer: Mutex<Renderer>,
+    gpu: Mutex<GpuSampler>,
+    cpu: Mutex<CpuSampler>,
     /// Ticks que el compositor no llegó a componer mientras se emitía o grababa.
     frames_lagged: AtomicU64,
     /// Fotogramas compuestos por segundo, medidos (bits de un `f32`).
@@ -293,11 +299,15 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
         let mut last_preview_size = [(0u32, 0u32); 2];
         // NV12 por lienzo y versión (programa, con alerta), reutilizados.
         let mut nv12_out: [[Vec<u8>; 2]; 2] = Default::default();
-        let mut was_encoding = false;
+        // `started` de la sesión que se codificaba en el tick anterior.
+        let mut was_encoding = None;
         let (mut fps_window, mut fps_frames) = (Instant::now(), 0u32);
         // Mientras se codifica: sin reposo ni ahorro de energía (y sin apagar la
         // pantalla si se captura, o la captura se quedaría en negro).
         let mut activity: Option<platform::process::Activity> = None;
+        let mut last_poke = Instant::now();
+        // Si en este ciclo hay un preview nuevo (sólo entonces se repinta la interfaz).
+        let mut published;
         loop {
             let Some(inner) = weak.upgrade() else { break };
             if inner.stop.load(Ordering::Relaxed) {
@@ -307,6 +317,12 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
             let encoding = inner.encoding.lock().clone();
             let fps = if video.eco_preview && encoding.is_none() { video.fps.min(30) } else { video.fps }.clamp(1, 120);
             let visible = super::sys::now_ns().saturating_sub(inner.preview_seen_ns.load(Ordering::Relaxed)) < PREVIEW_STALE_NS;
+            if !visible && last_poke.elapsed() >= PREVIEW_POKE {
+                // Nadie pinta el preview: un aviso de vez en cuando; si la ventana
+                // vuelve a verse, pintará, marcará `preview_seen` y se reanuda.
+                last_poke = Instant::now();
+                let _ = inner.preview_tx.try_send(());
+            }
             if !visible && encoding.is_none() {
                 drop(inner);
                 std::thread::sleep(Duration::from_millis(100));
@@ -332,17 +348,25 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
             }
             cycle += 1;
             fps_frames += 1;
+            published = false;
             let window = now.saturating_duration_since(fps_window);
             if window >= Duration::from_secs(1) {
                 let measured = fps_frames as f32 / window.as_secs_f32();
                 inner.render_fps.store(measured.to_bits(), Ordering::Relaxed);
                 (fps_window, fps_frames) = (now, 0);
             }
-            if was_encoding && encoding.is_none() {
+            // Al acabar la sesión, o si en un mismo tick empieza otra, lo que
+            // quedaba en los anillos de lectura no es de esta sesión.
+            let same_session = match (&was_encoding, &encoding) {
+                (Some(before), Some(e)) => *before == e.started,
+                (None, None) => true,
+                _ => false,
+            };
+            if was_encoding.is_some() && !same_session {
                 compositors.iter_mut().flatten().for_each(Compositor::stop_encoding);
                 nv12_out = Default::default();
             }
-            was_encoding = encoding.is_some();
+            was_encoding = encoding.as_ref().map(|e| e.started);
             let mut canvases = if visible { inner.preview_canvases.lock().clone() } else { Vec::new() };
             for (canvas, _, _) in encoding.iter().flat_map(|e| &e.targets) {
                 if !canvases.contains(canvas) {
@@ -393,8 +417,25 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                 let slot = &mut compositors[ix(canvas)];
                 if slot.is_none() {
                     *slot = Compositor::new();
+                    *inner.renderer.lock() = match slot {
+                        Some(_) => Renderer::Direct3D {
+                            name: platform::d3d::device().map(|d| d.adapter.clone()).unwrap_or_default(),
+                        },
+                        None => Renderer::Failed,
+                    };
                 }
                 let Some(compositor) = slot else { continue };
+                // Controlador de la GPU reiniciado: el dispositivo ya no dibuja.
+                // Se avisa (diagnóstico de GPU) en vez de emitir en negro sin más.
+                if cycle.is_multiple_of(64)
+                    && let Some(reason) = platform::d3d::device().and_then(platform::d3d::Device::removed_reason)
+                {
+                    let mut renderer = inner.renderer.lock();
+                    if *renderer != Renderer::Failed {
+                        log::error!("Direct3D 11: dispositivo retirado ({reason})");
+                        *renderer = Renderer::Failed;
+                    }
+                }
                 let view = scene.for_canvas(canvas);
                 let from_view = transition.as_ref().map(|t| (t.from.for_canvas(canvas), t.progress(started), t.kind));
                 let from = from_view.as_ref().map(|(scene, t, kind)| (scene, *t, *kind));
@@ -448,14 +489,16 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                     preview_settle[i] -= 1;
                     seq += 1;
                     let shown = alert.as_ref().map_or(&program, |(image, _)| image);
-                    if let Some(preview) = compositor.render_preview(shown, preview_sizes[i], seq, cycle) {
+                    let last = preview_settle[i] == 0;
+                    if let Some(preview) = compositor.render_preview(shown, preview_sizes[i], seq, cycle, last) {
                         inner.previews.lock()[i] = Some(Arc::new(preview));
+                        published = true;
                     }
                 }
             }
             *inner.native_sizes.lock() = sizes;
             *inner.chat_rects.lock() = chat_rects;
-            if visible {
+            if published {
                 let _ = inner.preview_tx.try_send(());
             }
             drop(inner);
@@ -573,6 +616,9 @@ impl Engine {
             preview_canvases: Mutex::new(vec![Canvas::Main]),
             previews: Mutex::new([None, None]),
             frames_lagged: AtomicU64::new(0),
+            renderer: Mutex::new(Renderer::Pending),
+            gpu: Mutex::new(GpuSampler::default()),
+            cpu: Mutex::new(CpuSampler::default()),
             render_fps: std::sync::atomic::AtomicU32::new(0),
             stop: std::sync::atomic::AtomicBool::new(false),
             session: Mutex::new(None),
@@ -1316,8 +1362,18 @@ impl Engine {
             self.publish_encoding(guard.as_ref());
             own
         };
-        if let Some(pipeline) = &own {
-            pipeline.encoder.finish();
+        let mut path = None;
+        // El vaciado puede tardar unos segundos: en otro hilo, para no frenar
+        // la interfaz. Después se suelta el grabador, que cierra el MP4.
+        if let Some(pipeline) = own {
+            path = pipeline.hub.recorder.read().as_ref().map(|r| r.path.clone());
+            std::thread::Builder::new()
+                .name("cierre-grabacion".into())
+                .spawn(move || {
+                    pipeline.encoder.finish();
+                    drop(pipeline.hub.recorder.write().take());
+                })
+                .ok();
         }
         let hubs: Vec<Arc<Hub>> = self
             .inner
@@ -1325,11 +1381,7 @@ impl Engine {
             .lock()
             .as_ref()
             .map(|s| s.recording.iter().chain(s.pipelines[0].iter()).map(|p| p.hub.clone()).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(own.as_ref().map(|p| p.hub.clone()))
-            .collect();
-        let mut path = None;
+            .unwrap_or_default();
         for hub in hubs {
             if let Some(r) = hub.recorder.write().take() {
                 // Al soltarlo se cierra su canal: el hilo drena la cola y cierra el MP4.
@@ -1362,7 +1414,6 @@ impl Engine {
             recording: record_started.is_some(),
             stream_secs: stream_started.map_or(0, |t| t.elapsed().as_secs()),
             record_secs: record_started.map_or(0, |t| t.elapsed().as_secs()),
-            mem_mb: platform::process::phys_footprint().map_or(0.0, |b| b as f32 / 1_048_576.0),
             render_fps: f32::from_bits(self.inner.render_fps.load(Ordering::Relaxed)),
             frames_lagged: self.inner.frames_lagged.load(Ordering::Relaxed),
             ..Stats::default()
@@ -1378,6 +1429,12 @@ impl Engine {
                     kind: pipeline.kind,
                     hardware: pipeline.encoder.hardware(),
                     detail: Some(pipeline.encoder.name()),
+                });
+                // El indicador de «bitrate reducido» compara lo actual con lo pedido.
+                stats.bitrates.push(CanvasBitrate {
+                    canvas,
+                    current: pipeline.encoder.bitrate_kbps(),
+                    target: pipeline.info.video_kbps,
                 });
                 if let Some(b) = pipeline.hub.broadcaster.read().as_ref() {
                     for status in b.statuses() {
@@ -1397,8 +1454,11 @@ impl Engine {
                 }
             }
             if let Some(recording) = &session.recording {
-                stats.frames_encoded += recording.encoder.frames_encoded();
-                stats.frames_failed += recording.encoder.frames_failed();
+                // Con emisión, sus fotogramas ya se contaron (los mismos, a la vez).
+                if session.pipelines[0].is_none() {
+                    stats.frames_encoded += recording.encoder.frames_encoded();
+                    stats.frames_failed += recording.encoder.frames_failed();
+                }
                 stats.encoders.push(EncoderStatus {
                     canvas: Canvas::Main,
                     kind: recording.kind,
@@ -1410,6 +1470,9 @@ impl Engine {
                 }
             }
         }
+        (stats.cpu_percent, stats.mem_mb) = self.inner.cpu.lock().sample();
+        let renderer = self.inner.renderer.lock().clone();
+        stats.gpu = self.inner.gpu.lock().sample(&renderer);
         stats.record_error = self.inner.record_error.lock().as_ref().and_then(|e| e.lock().clone());
         stats
     }
@@ -1432,5 +1495,34 @@ impl Engine {
         sessions.system = None;
         drop(sessions);
         self.inner.mixer.shutdown();
+    }
+}
+
+/// Uso de CPU (porcentaje de un núcleo, como en macOS) y memoria del proceso.
+#[derive(Default)]
+struct CpuSampler {
+    last: Option<(Instant, f64)>,
+    cpu: f32,
+    mem: f32,
+}
+
+impl CpuSampler {
+    fn sample(&mut self) -> (f32, f32) {
+        let now = Instant::now();
+        if self.last.is_some_and(|(t, _)| now.saturating_duration_since(t) < Duration::from_millis(900)) {
+            return (self.cpu, self.mem);
+        }
+        let total = platform::process::cpu_time_secs();
+        if let Some((t, prev)) = self.last {
+            let dt = now.saturating_duration_since(t).as_secs_f64();
+            if dt > 0.0 {
+                self.cpu = (((total - prev).max(0.0) / dt) * 100.0) as f32;
+            }
+        }
+        self.last = Some((now, total));
+        if let Some(bytes) = platform::process::phys_footprint() {
+            self.mem = bytes as f32 / 1_048_576.0;
+        }
+        (self.cpu, self.mem)
     }
 }

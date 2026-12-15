@@ -1459,25 +1459,36 @@ impl MainView {
         if pages.is_empty() {
             return;
         }
-        let mut open = std::process::Command::new("/usr/bin/open");
-        // `-n`: con Helium ya abierto, `open` ignoraría los argumentos; Helium los pasa a su instancia.
-        open.args(["-n", "-a", "Helium", "--args", "--new-window"]).args(pages);
-        let opened = cx.background_spawn(async move { open.output() });
-        cx.spawn_in(window, async move |this, cx| {
-            let error = match opened.await {
-                Ok(out) if out.status.success() => return,
-                Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                Err(e) => e.to_string(),
-            };
-            this.update_in(cx, |_, window, cx| {
-                window.push_notification(
-                    Notification::error(error).title(tr("No se pudo abrir Helium", "Couldn't open Helium")),
-                    cx,
-                );
+        // En Windows, cada página en el navegador predeterminado.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            for page in &pages {
+                cx.open_url(page);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut open = std::process::Command::new("/usr/bin/open");
+            // `-n`: con Helium ya abierto, `open` ignoraría los argumentos; Helium los pasa a su instancia.
+            open.args(["-n", "-a", "Helium", "--args", "--new-window"]).args(pages);
+            let opened = cx.background_spawn(async move { open.output() });
+            cx.spawn_in(window, async move |this, cx| {
+                let error = match opened.await {
+                    Ok(out) if out.status.success() => return,
+                    Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    Err(e) => e.to_string(),
+                };
+                this.update_in(cx, |_, window, cx| {
+                    window.push_notification(
+                        Notification::error(error).title(tr("No se pudo abrir Helium", "Couldn't open Helium")),
+                        cx,
+                    );
+                })
+                .ok();
             })
-            .ok();
-        })
-        .detach();
+            .detach();
+        }
     }
 
     /// Lo que conviene revisar antes de emitir: micrófono silenciado o sin
@@ -1852,7 +1863,12 @@ impl Render for Shell {
             }))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
                 let m = ev.modifiers;
-                let only_cmd = m.platform && !(m.shift || m.alt || m.control);
+                // La tecla de los atajos: ⌘ en macOS y Ctrl en Windows.
+                let only_cmd = if cfg!(target_os = "macos") {
+                    m.platform && !(m.shift || m.alt || m.control)
+                } else {
+                    m.control && !(m.shift || m.alt || m.platform)
+                };
                 this.dock.update(cx, |dock, cx| dock.set_scene_hints(only_cmd, cx));
             }))
             .on_action(on(main, |m, _: &OpenSettings, window, cx| settings::open(m, window, cx)))
@@ -2052,7 +2068,14 @@ impl Render for TopBar {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().font_bold().text_sm().child("Butake Live"))
+                    .map(|el| {
+                        // En macOS lo de la app está en la barra de menús. En Windows no
+                        // hay: el nombre abre el mismo menú (Acerca de, actualizaciones…).
+                        #[cfg(not(target_os = "macos"))]
+                        return el.child(own_clicks(app_menu_button(main.clone())));
+                        #[cfg(target_os = "macos")]
+                        el.child(div().font_bold().text_sm().child("Butake Live"))
+                    })
                     .child(div().text_color(theme.muted_foreground).text_xs().child("/"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(m.config.active_scene().name.clone())),
             )
@@ -2148,7 +2171,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("undo-2"))
-                                    .tooltip(tr("Deshacer (⌘Z)", "Undo (⌘Z)"))
+                                    .tooltip(format!("{} ({})", tr("Deshacer", "Undo"), shortcut("⌘Z", "Ctrl+Z")))
                                     .disabled(!m.can_undo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.undo(cx))),
                             )
@@ -2157,7 +2180,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("redo-2"))
-                                    .tooltip(tr("Rehacer (⇧⌘Z)", "Redo (⇧⌘Z)"))
+                                    .tooltip(format!("{} ({})", tr("Rehacer", "Redo"), shortcut("⇧⌘Z", "Ctrl+Y")))
                                     .disabled(!m.can_redo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.redo(cx))),
                             ),
@@ -2167,11 +2190,44 @@ impl Render for TopBar {
                             .ghost()
                             .small()
                             .icon(IconName::Settings)
-                            .tooltip(tr("Ajustes (⌘,)", "Settings (⌘,)"))
+                            .tooltip(format!("{} ({})", tr("Ajustes", "Settings"), shortcut("⌘,", "Ctrl+,")))
                             .on_click(on(&main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
                     )),
             )
     }
+}
+
+/// El menú de la app en Windows (en macOS es la barra de menús del sistema).
+#[cfg(not(target_os = "macos"))]
+fn app_menu_button(main: Entity<MainView>) -> Stateful<Div> {
+    div().id("app-menu-wrap").child(Button::new("app-menu").ghost().small().label("Butake Live").dropdown_caret(true).dropdown_menu(move |menu, _, _| {
+        let item = |label: &'static str| PopupMenuItem::new(label);
+        let (settings, undo, redo, chat) = (main.clone(), main.clone(), main.clone(), main.clone());
+        menu.item(item(tr("Acerca de Butake Live", "About Butake Live")).on_click(|_, window, cx| super::about::open(window, cx)))
+            .item(
+                item(tr("Buscar actualizaciones…", "Check for Updates…"))
+                    .on_click(|_, _, cx| cx.dispatch_action(&super::CheckForUpdates)),
+            )
+            .separator()
+            .item(item(tr("Ajustes…  (Ctrl+,)", "Settings…  (Ctrl+,)")).on_click(move |_, window, cx| {
+                settings.update(cx, |m, cx| settings::open(m, window, cx));
+            }))
+            .separator()
+            .item(item(tr("Deshacer  (Ctrl+Z)", "Undo  (Ctrl+Z)")).on_click(move |_, _, cx| undo.update(cx, |m, cx| m.undo(cx))))
+            .item(item(tr("Rehacer  (Ctrl+Y)", "Redo  (Ctrl+Y)")).on_click(move |_, _, cx| redo.update(cx, |m, cx| m.redo(cx))))
+            .separator()
+            .item(
+                item(tr("Mostrar / ocultar panel de chat", "Show / Hide Chat Panel"))
+                    .on_click(move |_, _, cx| chat.update(cx, |m, cx| m.toggle_chat_panel(cx))),
+            )
+            .separator()
+            .item(item(tr("Salir", "Exit")).on_click(|_, _, cx| cx.dispatch_action(&super::Quit)))
+    }))
+}
+
+/// Atajo para mostrar: `⌘Z` en macOS y `Ctrl+Z` en Windows.
+pub(super) fn shortcut(mac: &str, windows: &str) -> String {
+    if cfg!(target_os = "macos") { mac.to_owned() } else { windows.to_owned() }
 }
 
 // =====================================================================
@@ -3113,10 +3169,19 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
         problems.push(tr("El micrófono está silenciado.", "The microphone is muted.").to_string());
     } else if audio.mic_enabled && !mic_live {
         problems.push(
-            tr(
-                "El micrófono no recibe señal: revisa que esté conectado y que Butake Live tenga permiso.",
-                "The microphone has no signal: check that it's connected and that Butake Live has permission.",
-            )
+            if cfg!(windows) {
+                tr(
+                    "El micrófono no recibe señal: revisa que esté conectado y, en Configuración → Privacidad y seguridad → \
+                     Micrófono, que esté activado «Permitir que las aplicaciones de escritorio accedan al micrófono».",
+                    "The microphone has no signal: check that it's connected and, in Settings → Privacy & security → \
+                     Microphone, that “Let desktop apps access your microphone” is on.",
+                )
+            } else {
+                tr(
+                    "El micrófono no recibe señal: revisa que esté conectado y que Butake Live tenga permiso.",
+                    "The microphone has no signal: check that it's connected and that Butake Live has permission.",
+                )
+            }
             .into(),
         );
     }
@@ -3124,6 +3189,18 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
     for (id, state) in health {
         let Some(source) = scene.sources.iter().find(|s| s.id == *id) else { continue };
         match state {
+            FrameHealth::Missing if cfg!(windows) && matches!(source.kind, SourceKind::Browser(_)) => problems.push(trf!(
+                "«{}» es una página web: Windows aún no las muestra.",
+                "“{}” is a web page: Windows doesn't show them yet.",
+                source.name
+            )),
+            FrameHealth::Missing if cfg!(windows) && matches!(source.kind, SourceKind::Camera { .. }) => problems.push(trf!(
+                "«{}» no muestra imagen: revisa que la cámara esté conectada y libre, y en Configuración → Privacidad y \
+                 seguridad → Cámara, que esté activado «Permitir que las aplicaciones de escritorio accedan a la cámara».",
+                "“{}” shows no image: check that the camera is connected and not in use, and in Settings → Privacy & \
+                 security → Camera, that “Let desktop apps access your camera” is on.",
+                source.name
+            )),
             FrameHealth::Missing => problems.push(trf!(
                 "«{}» no muestra imagen: revisa el permiso, el dispositivo o la ventana capturada.",
                 "“{}” shows no image: check the permission, the device or the captured window.",
@@ -3272,7 +3349,7 @@ impl Dock {
                 )
                 .child(div().flex_1().min_w_0().truncate().text_sm().child(scene.name.clone()))
                 .when(self.scene_hints && ix < 9, |el| {
-                    el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("⌘{}", ix + 1)))
+                    el.child(div().text_xs().text_color(theme.muted_foreground).child(shortcut(&format!("⌘{}", ix + 1), &format!("Ctrl+{}", ix + 1))))
                 })
                 .context_menu({
                     let weak = main.downgrade();
@@ -3581,14 +3658,25 @@ impl Dock {
                                             .text_color(palette::live())
                                             .child(tr("satura", "clipping"))
                                             .tooltip(|window, cx| {
-                                                Tooltip::new(tr(
-                                                    "La señal ya llega recortada del micrófono o de la interfaz. \
-                                                     Baja su ganancia de entrada (o el volumen de entrada en \
-                                                     Ajustes del Sistema → Sonido) hasta que deje de aparecer.",
-                                                    "The signal is already clipped when it leaves the microphone \
-                                                     or the interface. Lower its input gain (or the input volume \
-                                                     in System Settings → Sound) until this goes away.",
-                                                ))
+                                                Tooltip::new(if cfg!(windows) {
+                                                    tr(
+                                                        "La señal ya llega recortada del micrófono o de la interfaz. \
+                                                         Baja su ganancia de entrada (o el volumen en Configuración → \
+                                                         Sistema → Sonido → Entrada) hasta que deje de aparecer.",
+                                                        "The signal is already clipped when it leaves the microphone \
+                                                         or the interface. Lower its input gain (or the volume in \
+                                                         Settings → System → Sound → Input) until this goes away.",
+                                                    )
+                                                } else {
+                                                    tr(
+                                                        "La señal ya llega recortada del micrófono o de la interfaz. \
+                                                         Baja su ganancia de entrada (o el volumen de entrada en \
+                                                         Ajustes del Sistema → Sonido) hasta que deje de aparecer.",
+                                                        "The signal is already clipped when it leaves the microphone \
+                                                         or the interface. Lower its input gain (or the input volume \
+                                                         in System Settings → Sound) until this goes away.",
+                                                    )
+                                                })
                                                 .build(window, cx)
                                             }),
                                     )

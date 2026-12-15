@@ -614,22 +614,32 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
         ),
     });
     let hint = |text: &'static str| div().text_xs().text_color(theme.muted_foreground).child(text);
+    // Enhanced Broadcasting aún no existe en Windows: no se ofrece.
+    let supported = cfg!(target_os = "macos");
+    let enhanced = supported && dest.enhanced;
     v_flex()
         .gap_1p5()
         .pt_1()
-        .child(
-            h_flex()
-                .gap_2()
-                .child(div().flex_1().text_sm().child("Enhanced Broadcasting"))
-                .child(Switch::new(("enhanced", ix)).small().checked(dest.enhanced).on_change(set_twitch(&main, id, TwitchOption::Enhanced))),
-        )
-        .child(hint(tr(
-            "Butake Live codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
-             tus espectadores eligen calidad sin depender de la transcodificación de Twitch.",
-            "Butake Live encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
-             together: your viewers pick a quality without relying on Twitch transcoding.",
-        )))
-        .when(dest.enhanced, |el| {
+        .when(supported, |el| {
+            el.child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().text_sm().child("Enhanced Broadcasting"))
+                    .child(
+                        Switch::new(("enhanced", ix))
+                            .small()
+                            .checked(dest.enhanced)
+                            .on_change(set_twitch(&main, id, TwitchOption::Enhanced)),
+                    ),
+            )
+            .child(hint(tr(
+                "Butake Live codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
+                 tus espectadores eligen calidad sin depender de la transcodificación de Twitch.",
+                "Butake Live encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
+                 together: your viewers pick a quality without relying on Twitch transcoding.",
+            )))
+        })
+        .when(enhanced, |el| {
             el.child(
                 h_flex()
                     .gap_2()
@@ -655,13 +665,13 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                 )
             }))
         })
-        .when(dest.enhanced && vertical_on && dest.canvas == Canvas::Vertical, |el| {
+        .when(enhanced && vertical_on && dest.canvas == Canvas::Vertical, |el| {
             el.child(hint(tr(
                 "Sólo funciona con Twitch en el lienzo principal; en el vertical emite como siempre.",
                 "Only works with Twitch on the main canvas; on the vertical one it streams as usual.",
             )))
         })
-        .when(dest.enhanced && m.engine.is_streaming() && status.is_none(), |el| {
+        .when(enhanced && m.engine.is_streaming() && status.is_none(), |el| {
             el.child(hint(tr("Se aplicará en la próxima emisión.", "Applies from the next stream.")))
         })
         .when_some(status, |el, (text, color)| el.child(div().text_xs().text_color(color).child(text)))
@@ -677,12 +687,21 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                         .on_change(set_twitch(&main, id, TwitchOption::TestMode)),
                 ),
         )
-        .child(hint(tr(
-            "Twitch recibe la emisión pero no la publica ni avisa a tus seguidores (bandwidthtest). \
-             Sirve para probar la conexión y Enhanced Broadcasting.",
-            "Twitch receives the stream but doesn't publish it or notify your followers (bandwidthtest). \
-             Useful for testing the connection and Enhanced Broadcasting.",
-        )))
+        .child(hint(if supported {
+            tr(
+                "Twitch recibe la emisión pero no la publica ni avisa a tus seguidores (bandwidthtest). \
+                 Sirve para probar la conexión y Enhanced Broadcasting.",
+                "Twitch receives the stream but doesn't publish it or notify your followers (bandwidthtest). \
+                 Useful for testing the connection and Enhanced Broadcasting.",
+            )
+        } else {
+            tr(
+                "Twitch recibe la emisión pero no la publica ni avisa a tus seguidores (bandwidthtest). \
+                 Sirve para probar la conexión.",
+                "Twitch receives the stream but doesn't publish it or notify your followers (bandwidthtest). \
+                 Useful for testing the connection.",
+            )
+        }))
         .when(dest.bandwidth_test, |el| {
             el.child(
                 h_flex().child(
@@ -1307,7 +1326,7 @@ impl SettingsView {
                 .detach();
             },
         ));
-        let reveal = Button::new("reveal-dir").ghost().small().icon(IconName::FolderOpen).tooltip(tr("Abrir en Finder", "Open in Finder")).on_click(
+        let reveal = Button::new("reveal-dir").ghost().small().icon(IconName::FolderOpen).tooltip(if cfg!(windows) { tr("Abrir en el Explorador de archivos", "Open in File Explorer") } else { tr("Abrir en Finder", "Open in Finder") }).on_click(
             on(&main, |m, _: &ClickEvent, _, cx| cx.open_with_system(std::path::Path::new(&m.config.output.record_dir))),
         );
         let app: &App = cx;
@@ -1482,13 +1501,14 @@ impl SettingsView {
             .child(group(
                 tr("Aplicación", "App"),
                 [
-                    row(
+                    Some(row(
                         tr("Idioma", "Language"),
                         None,
                         choice("language", main, languages, language, false, |m, l, cx| m.set_language(l, cx)),
                         cx,
-                    ),
-                    row(
+                    )),
+                    // Windows no tiene esa opción: la fila no se muestra.
+                    cfg!(target_os = "macos").then(|| row(
                         tr("Ocultar las notificaciones", "Hide notifications"),
                         Some(tr(
                             "Los avisos de macOS no salen en el directo ni en las grabaciones al capturar la pantalla. Tú los sigues viendo.",
@@ -1498,8 +1518,8 @@ impl SettingsView {
                             .checked(hide_notifications)
                             .on_change(on(main, |m, on: &bool, _, cx| m.set_hide_notifications(*on, cx))),
                         cx,
-                    ),
-                    row(
+                    )),
+                    Some(row(
                         tr("Buscar actualizaciones", "Check for updates"),
                         Some(tr(
                             "Al abrir la app y cada 6 horas. Si hay una versión nueva, sale un botón para instalarla arriba a la derecha; nunca se instala sola.",
@@ -1509,8 +1529,10 @@ impl SettingsView {
                             .checked(check_updates)
                             .on_change(on(main, |m, on: &bool, _, cx| m.set_check_updates(*on, cx))),
                         cx,
-                    ),
-                ],
+                    )),
+                ]
+                .into_iter()
+                .flatten(),
                 cx,
             ))
             .child(
