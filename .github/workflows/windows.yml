@@ -54,7 +54,38 @@ jobs:
           Stop-Process -Id $p.Id
           Get-Content "$env:LOCALAPPDATA\ButakeLive\Logs\*" -ErrorAction SilentlyContinue
 
+      # El instalador (Inno Setup viene en las imágenes de GitHub; si no, se instala).
+      - name: Instalador
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DNumericVersion=$(($version -split '-')[0])" resources\windows\butake-live.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup falló' }
+          $setup = "dist\ButakeLive-$version-windows-x64-setup.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLower()
+          Set-Content -NoNewline -Encoding ascii "$setup.sha256" "$hash  ButakeLive-$version-windows-x64-setup.exe`n"
+
+      # Instala en silencio, comprueba que la app instalada arranca y la desinstala.
+      - name: Instalar y desinstalar
+        run: |
+          $setup = Get-ChildItem dist\*-setup.exe | Select-Object -First 1
+          $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "El instalador acabó con $($p.ExitCode)" }
+          $app = "$env:LOCALAPPDATA\Programs\Butake Live"
+          if (-not (Test-Path "$app\butake-live.exe")) { throw 'No se instaló butake-live.exe' }
+          if (-not (Test-Path "$app\unins000.exe")) { throw 'Falta el desinstalador' }
+          $run = Start-Process "$app\butake-live.exe" -PassThru
+          Start-Sleep -Seconds 10
+          if ($run.HasExited) { throw "La app instalada se cerró con código $($run.ExitCode)" }
+          Stop-Process -Id $run.Id
+          Start-Sleep -Seconds 2
+          $u = Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru -Wait
+          if ($u.ExitCode -ne 0) { throw "El desinstalador acabó con $($u.ExitCode)" }
+
       - uses: actions/upload-artifact@v4
         with:
           name: butake-live-windows
-          path: target/release/butake-live.exe
+          path: |
+            target/release/butake-live.exe
+            dist/*-setup.exe
+            dist/*-setup.exe.sha256

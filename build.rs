@@ -17,10 +17,23 @@ fn main() {
         // Icono y datos de versión del .exe. El manifiesto (DPI, controles
         // comunes) lo incrusta GPUI (feature `windows-manifest`).
         Ok("windows") => {
-            let rc = root.join("resources/windows/butake-live.rc");
-            println!("cargo:rerun-if-changed={}", rc.display());
-            println!("cargo:rerun-if-changed={}", root.join("resources/windows/butake-live.ico").display());
-            embed_resource::compile(&rc, embed_resource::NONE).manifest_optional().expect("recursos de Windows");
+            // La versión sale de Cargo.toml: se genera el .rc con ella en OUT_DIR.
+            let template = root.join("resources/windows/butake-live.rc");
+            let icon = root.join("resources/windows/butake-live.ico");
+            println!("cargo:rerun-if-changed={}", template.display());
+            println!("cargo:rerun-if-changed={}", icon.display());
+            let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+            let numbers: Vec<&str> = version.split(['.', '-']).take(3).collect();
+            let rc = std::fs::read_to_string(&template)
+                .expect("butake-live.rc")
+                .replace("0,4,0,0", &format!("{},0", numbers.join(",")))
+                .replace("\"0.4.0\"", &format!("\"{version}\""));
+            // Junto al icono, para que la ruta relativa del .rc lo encuentre.
+            let dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+            std::fs::copy(&icon, dir.join("butake-live.ico")).expect("copiar el icono");
+            let out = dir.join("butake-live.rc");
+            std::fs::write(&out, rc).expect("escribir butake-live.rc");
+            embed_resource::compile(&out, embed_resource::NONE).manifest_optional().expect("recursos de Windows");
         }
         _ => {}
     }

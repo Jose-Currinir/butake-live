@@ -48,3 +48,38 @@ fn tempfile_in(dir: &Path) -> bool {
     let _ = std::fs::remove_file(&probe);
     ok
 }
+
+/// Versión de producto (`X.Y.Z`) de un ejecutable, de su recurso VERSIONINFO.
+pub fn file_version(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut handle = 0u32;
+    // SAFETY: ruta terminada en nulo; salida local.
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    // SAFETY: `data` tiene los `size` bytes que pidió la llamada anterior.
+    if unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+    let root: [u16; 2] = [u16::from(b'\\'), 0];
+    let mut info: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    // SAFETY: bloque leído arriba; la salida apunta dentro de `data`, que vive
+    // mientras se lee.
+    if unsafe { VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), &mut info, &mut len) } == 0
+        || info.is_null()
+        || (len as usize) < size_of::<VS_FIXEDFILEINFO>()
+    {
+        return None;
+    }
+    // SAFETY: VerQueryValueW devolvió un VS_FIXEDFILEINFO completo dentro de `data`.
+    let fixed = unsafe { std::ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>()) };
+    let (ms, ls) = (fixed.dwProductVersionMS, fixed.dwProductVersionLS);
+    Some(format!("{}.{}.{}", ms >> 16, ms & 0xFFFF, ls >> 16))
+}

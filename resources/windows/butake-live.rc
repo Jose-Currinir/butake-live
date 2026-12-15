@@ -1,4 +1,5 @@
-// Recursos del ejecutable de Windows. Se compila desde build.rs.
+// Recursos del ejecutable de Windows. build.rs pone la versión de Cargo.toml
+// (donde dice 0.4.0) y la ruta del icono, y lo compila.
 #include <winver.h>
 
 1 ICON "butake-live.ico"
