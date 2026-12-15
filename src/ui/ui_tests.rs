@@ -725,7 +725,7 @@ fn resync_button_realigns_a_running_broadcast_twice(cx: &mut TestAppContext) {
     use crate::config::Destination;
     use std::time::{Duration, Instant};
 
-    let (port, received) = crate::engine::core::fake_server();
+    let (port, received) = crate::engine::test_rtmp::fake_server();
     let mut config = test_config();
     config.output.record_dir = Config::path().parent().unwrap().to_string_lossy().into_owned();
     let mut dest = Destination::new(Platform::Custom);

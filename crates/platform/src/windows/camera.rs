@@ -178,7 +178,7 @@ fn best_native(reader: &IMFSourceReader) -> Option<IMFMediaType> {
         // SAFETY: lectura de atributos de un tipo válido.
         let (size, rate) = unsafe { (media_type.GetUINT64(&MF_MT_FRAME_SIZE), media_type.GetUINT64(&MF_MT_FRAME_RATE)) };
         let Ok((w, h)) = size.map(unpack) else { continue };
-        let fps = rate.map(unpack).map(|(n, d)| if d == 0 { 0 } else { n / d }).unwrap_or(0);
+        let fps = rate.map(unpack).and_then(|(n, d)| n.checked_div(d)).unwrap_or(0);
         if w > 1920 || h > 1080 {
             continue;
         }

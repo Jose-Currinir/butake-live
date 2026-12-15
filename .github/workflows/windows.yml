@@ -1,0 +1,60 @@
+# Compila Butake Live en Windows, pasa las pruebas y deja el .exe como artefacto.
+name: Windows
+
+on:
+  push:
+    branches: [main, windows-port]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust estable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # aws-lc-sys compila código ensamblador con NASM.
+      - name: NASM
+        run: choco install nasm -y --no-progress
+
+      - name: Pruebas
+        run: |
+          $env:PATH = "C:\Program Files\NASM;$env:PATH"
+          cargo test --workspace -- --test-threads=4
+
+      - name: Release
+        run: |
+          $env:PATH = "C:\Program Files\NASM;$env:PATH"
+          cargo build --release
+
+      # Arranca la app y comprueba que sigue viva a los 15 s (sin ventana de consola).
+      - name: Arranque
+        run: |
+          $p = Start-Process target\release\butake-live.exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) { Get-Content "$env:LOCALAPPDATA\ButakeLive\Logs\*" -ErrorAction SilentlyContinue; throw "La app se cerró con código $($p.ExitCode)" }
+          Stop-Process -Id $p.Id
+          Get-Content "$env:LOCALAPPDATA\ButakeLive\Logs\*" -ErrorAction SilentlyContinue
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: butake-live-windows
+          path: target/release/butake-live.exe

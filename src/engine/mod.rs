@@ -21,6 +21,8 @@ pub mod output;
 pub mod recorder;
 pub mod rtmp;
 pub mod stats;
+#[cfg(test)]
+pub mod test_rtmp;
 pub mod voice;
 
 // macOS.

@@ -46,6 +46,15 @@ unsafe impl Sync for Inner {}
 #[derive(Clone)]
 pub struct PixelBuffer(Arc<Inner>);
 
+/// Dos `PixelBuffer` son iguales si son el mismo búfer (como en macOS).
+impl PartialEq for PixelBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PixelBuffer {}
+
 impl std::fmt::Debug for PixelBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "PixelBuffer({}×{} {:?})", self.0.width, self.0.height, self.0.format)

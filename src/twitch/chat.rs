@@ -7,12 +7,12 @@ use anyhow::{Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
-#[cfg(unix)]
-use std::os::fd::AsFd;
+use rustix::fd::AsFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+/// En Windows el despertador es un par de sockets TCP por loopback.
 #[cfg(windows)]
-type UnixStream = no_waker::NoWaker;
+type UnixStream = std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -132,7 +132,7 @@ pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender
     let (outgoing, rx) = crossbeam_channel::bounded(32);
     let stop = Arc::new(AtomicBool::new(false));
     // Sin el par de sockets, el hilo se despierta cada `POLL` (como antes).
-    let pair = UnixStream::pair()
+    let pair = stream_pair()
         .and_then(|(a, b)| {
             a.set_nonblocking(true)?;
             b.set_nonblocking(true)?;
@@ -315,64 +315,47 @@ fn session(
     }
 }
 
+/// Dos extremos conectados para despertar al hilo del chat.
+#[cfg(unix)]
+fn stream_pair() -> std::io::Result<(UnixStream, UnixStream)> {
+    UnixStream::pair()
+}
+
+/// Windows no tiene `UnixStream::pair`: se conecta un socket TCP a un
+/// listener de loopback efímero y se comprueba que el aceptado es el nuestro
+/// (otro proceso local podría conectarse antes).
+#[cfg(windows)]
+fn stream_pair() -> std::io::Result<(UnixStream, UnixStream)> {
+    use std::net::{Ipv4Addr, TcpListener};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let client = UnixStream::connect(listener.local_addr()?)?;
+    let mine = client.local_addr()?;
+    for _ in 0..8 {
+        let (server, peer) = listener.accept()?;
+        if peer == mine {
+            client.set_nodelay(true)?;
+            server.set_nodelay(true)?;
+            return Ok((client, server));
+        }
+    }
+    Err(std::io::Error::other("otro proceso ocupó el despertador del chat"))
+}
+
 /// Espera a que `sock` tenga datos (o se cierre), a que se despierte el hilo o
 /// a que pase `timeout`. `true` sólo si hay algo que leer del socket.
-#[cfg(unix)]
+/// (`poll` en Unix; `WSAPoll` en Windows.)
 fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Duration) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let mut fds = [PollFd::new(sock, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
     // Se redondea hacia arriba al milisegundo (como antes): nunca antes de tiempo.
     let millis = timeout.as_millis().min(i32::MAX as u128 - 1) as i64 + 1;
-    let timeout = Timespec { tv_sec: millis / 1000, tv_nsec: (millis % 1000) * 1_000_000 };
+    let timeout = Timespec { tv_sec: (millis / 1000) as _, tv_nsec: ((millis % 1000) * 1_000_000) as _ };
     let ready = poll(&mut fds, Some(&timeout)).unwrap_or(0);
     let (sock_events, wake_events) = (fds[0].revents(), fds[1].revents());
     if !wake_events.is_empty() {
         waker.drain();
     }
     ready > 0 && !sock_events.is_empty()
-}
-
-/// En Windows no hay `UnixStream::pair`: el chat funciona sin despertador y
-/// mira la parada y los envíos cada `POLL` (lo mismo que hace en macOS si el
-/// par de sockets no se pudo crear). TODO(windows): despertar con un
-/// `WSAEVENT` (`WSAEventSelect` + `WSAWaitForMultipleEvents`).
-#[cfg(windows)]
-mod no_waker {
-    use std::io;
-
-    /// Despertador que no existe: el tipo no tiene valores.
-    pub enum NoWaker {}
-
-    impl NoWaker {
-        pub fn pair() -> io::Result<(Self, Self)> {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "sin pares de sockets en Windows"))
-        }
-
-        pub fn set_nonblocking(&self, _on: bool) -> io::Result<()> {
-            match *self {}
-        }
-    }
-
-    impl io::Read for &NoWaker {
-        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-            match **self {}
-        }
-    }
-
-    impl io::Write for &NoWaker {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            match **self {}
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            match **self {}
-        }
-    }
-}
-
-#[cfg(windows)]
-fn socket_ready<T>(_sock: &T, wake: &UnixStream, _waker: &Waker, _timeout: Duration) -> bool {
-    match *wake {}
 }
 
 /// Texto a enviar: una sola línea de hasta 500 caracteres; `/me` se convierte en ACTION.
@@ -591,8 +574,8 @@ mod tests {
 
     #[test]
     fn idle_connection_sleeps_until_data_or_wake() {
-        let (mut server, sock) = UnixStream::pair().unwrap();
-        let (wake_tx, wake_rx) = UnixStream::pair().unwrap();
+        let (mut server, sock) = stream_pair().unwrap();
+        let (wake_tx, wake_rx) = stream_pair().unwrap();
         wake_tx.set_nonblocking(true).unwrap();
         wake_rx.set_nonblocking(true).unwrap();
         let (outgoing, _rx) = crossbeam_channel::bounded(2);
