@@ -574,6 +574,9 @@ fn soft_clip(s: f32) -> f32 {
 
 pub use platform::aac::AacEncoder;
 
+/// Quién codifica el AAC, para los mensajes de error.
+const AAC_BACKEND: &str = if cfg!(windows) { "Media Foundation" } else { "AudioToolbox" };
+
 /// Codificador AAC-LC a `rate` Hz para bloques de `BLOCK_FRAMES` frames estéreo a 48 kHz.
 fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
     let bitrate = bitrate_kbps.clamp(64, 320) * 1000;
@@ -582,8 +585,9 @@ fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
         Err(status) => bail!(
             "{}",
             trf!(
-                "No se pudo crear el codificador AAC (AudioToolbox {status})",
-                "Could not create the AAC encoder (AudioToolbox {status})"
+                "No se pudo crear el codificador AAC ({} {status})",
+                "Could not create the AAC encoder ({} {status})",
+                AAC_BACKEND
             )
         ),
     }

@@ -18,6 +18,8 @@ La app mantiene `#![forbid(unsafe_code)]`: lo nuevo para Windows que necesite `u
 - Cuentas de Twitch y YouTube, chat de los dos y comandos del chat. En Windows el chat de Twitch revisa cada 150 ms si hay mensajes por enviar, porque no hay `UnixStream::pair` para despertarlo antes (ver TODO en `src/twitch/chat.rs`).
 - Configuración en `%APPDATA%\ButakeLive\config.json` y registros en `%LOCALAPPDATA%\ButakeLive\Logs\butake-live.log`.
 - Lista de pantallas (`EnumDisplayMonitors`), prioridad de hilos, memoria del proceso, espacio libre en disco e idiomas preferidos.
+- **Audio** (sin probar en Windows real): lista de micrófonos y el predeterminado, captura del micrófono y del audio del sistema (WASAPI en bucle) hacia el mezclador común, vúmetros, volumen y silencio, filtro de voz, y reapertura si el dispositivo se desconecta o cambia el predeterminado. Se pide a WASAPI float estéreo a 48 kHz con `AUTOCONVERTPCM`, así que Windows convierte el formato del dispositivo. Código en `crates/platform/src/windows/capture.rs` y `src/engine/windows/devices.rs`.
+- **Codificador AAC** con el MFT de Media Foundation (`crates/platform/src/windows/aac.rs`): AAC-LC crudo, 96 a 192 kbps (los que admite el de Microsoft) y remuestreo a 44,1 kHz para los destinos que lo piden. Está listo, pero nadie lo usa hasta que exista la emisión (paso 7). Falta medir su retardo real (`leading_frames`, ver TODO).
 - Atajos con Ctrl en vez de ⌘.
 
 ## Qué falta, en orden
@@ -26,7 +28,7 @@ Cada paso deja la app usable y se puede probar por separado.
 
 1. **Probar en Windows real** lo que ya compila: arranque, interfaz, ajustes, cuentas y chat. Arreglar lo que salga.
 2. **Pruebas en Windows**: hoy `cargo test` sólo compila en macOS. Las pruebas de UI dependen de `gpui-pre-apple` y algunas del motor usan tipos de CoreVideo. Habría que dejar en Windows las de los módulos comunes (FLV, RTMP, salidas, grabación, mezcla de audio, chat, configuración).
-3. **Audio**: micrófonos con WASAPI (`platform::capture`, `engine/windows/devices.rs`), audio del sistema con WASAPI en loopback y AAC con el MFT de Media Foundation (`platform/src/windows/aac.rs`). Con esto ya funcionan los vúmetros.
+3. ~~**Audio**~~: hecho (micro, audio del sistema, AAC). Queda probarlo en Windows real: que suenen los vúmetros con el micro y con un vídeo de YouTube de fondo, desenchufar y enchufar un micro USB, y cambiar el predeterminado en Configuración.
 4. **Captura de vídeo**: pantallas y ventanas con Windows.Graphics.Capture (`Direct3D11CaptureFramePool`) y cámaras con Media Foundation (`IMFSourceReader`). Los fotogramas serán texturas D3D11 compartidas; `platform::cv::PixelBuffer` pasará a envolver una.
 5. **Compositor Direct3D 11** (`engine/windows/compositor.rs`): el equivalente del compositor Metal (capas, recortes, máscaras, bordes, sombras, transiciones), con salida NV12 BT.709 y textos con DirectWrite. Incluye el **preview**: GPUI en Windows dibuja con DirectX 11, así que la textura del programa se puede mostrar sin copiarla (hoy `paint_surface` sólo existe en macOS; ver TODO en `src/ui/main_view.rs`).
 6. **Codificador de vídeo** (`engine/windows/video_encoder.rs`): H.264 y HEVC por hardware con Media Foundation, usando NVENC, AMF o Quick Sync según la GPU, con entrada NV12 en D3D11 a través de `IMFDXGIDeviceManager`.

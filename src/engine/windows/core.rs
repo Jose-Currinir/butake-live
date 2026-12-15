@@ -1,21 +1,23 @@
 //! Motor en Windows: misma API que `engine/core.rs` para que la interfaz,
 //! las cuentas, el chat y la configuración funcionen igual.
 //!
-//! Estado: esqueleto. Guarda la escena, el chat y los ajustes que le manda la
-//! interfaz, y mezcla el audio con el `Mixer` común, pero todavía no captura,
-//! no compone, no codifica vídeo y no emite. `start_stream` y `start_record`
-//! fallan con un mensaje claro.
+//! Estado: guarda la escena, el chat y los ajustes que le manda la interfaz, y
+//! captura el micrófono y el audio del sistema (WASAPI) hacia el `Mixer`
+//! común, con sus vúmetros. Todavía no captura vídeo, no compone, no codifica
+//! vídeo y no emite: `start_stream` y `start_record` fallan con un mensaje claro.
 //!
 //! Lo que falta, en orden (ver `docs/WINDOWS.md`):
-//! 1. Captura (`platform::capture`, Windows.Graphics.Capture / Media Foundation / WASAPI).
+//! 1. Captura de vídeo (`platform::capture`, Windows.Graphics.Capture / Media Foundation).
 //! 2. Compositor D3D11 (`engine/windows/compositor.rs`) y preview.
 //! 3. Codificador Media Foundation (`engine/windows/video_encoder.rs`) y AAC (`platform::aac`).
 //! 4. Unir todo con los módulos comunes (`output`, `rtmp`, `recorder`, `enhanced`),
 //!    que ya compilan y no cambian.
 
 use super::audio::Mixer;
+use super::devices::AudioSession;
 use super::stats::{FrameHealth, Levels, Stats};
 use super::sys::PixelBuffer;
+use platform::capture::AudioSource;
 use crate::config::{AudioSettings, Canvas, Config, Destination, Scene, SourceKind, TransitionSettings, VideoSettings};
 use crate::i18n::tr;
 use anyhow::{Result, bail};
@@ -45,9 +47,23 @@ struct Inner {
     chat_highlight: Mutex<Option<Arc<crate::config::ChatHighlight>>>,
     twitch_alert: Mutex<Option<Arc<crate::config::TwitchAlert>>>,
     mixer: Arc<Mixer>,
+    audio_sessions: Mutex<AudioSessions>,
     /// Se conserva para que la interfaz no vea el canal cerrado; el preview
     /// avisará por aquí cuando exista el compositor D3D11.
     _preview_tx: async_channel::Sender<()>,
+}
+
+#[derive(Default)]
+struct AudioSessions {
+    /// Micrófono pedido (`None`: el predeterminado) y su captura.
+    mic: Option<(Option<String>, Arc<AudioSession>)>,
+    system: Option<Arc<AudioSession>>,
+}
+
+/// Cierra una captura en otro hilo: parar WASAPI puede tardar y no debe
+/// bloquear la interfaz.
+fn close_later(session: Arc<AudioSession>) {
+    platform::process::spawn_detached("butake-live-close-capture", move || drop(session));
 }
 
 #[derive(Clone)]
@@ -76,10 +92,13 @@ impl Engine {
             chat_highlight: Mutex::new(None),
             twitch_alert: Mutex::new(None),
             mixer: Mixer::start(),
+            audio_sessions: Mutex::new(AudioSessions::default()),
             _preview_tx: preview_tx,
         });
-        log::warn!("Motor de Windows en esqueleto: sin captura, composición ni emisión todavía");
-        (Self { inner }, preview_rx)
+        log::warn!("Motor de Windows incompleto: audio sí; vídeo, composición y emisión todavía no");
+        let engine = Self { inner };
+        engine.apply_audio(&config.audio);
+        (engine, preview_rx)
     }
 
     pub fn mixer(&self) -> &Arc<Mixer> {
@@ -145,9 +164,78 @@ impl Engine {
 
     pub fn restart_capture(&self, _kind: &SourceKind) {}
 
-    pub fn apply_audio(&self, _audio: &AudioSettings) {}
+    /// Volúmenes, silencio y qué se captura. Como en macOS: sólo se reabre
+    /// una captura si cambia el dispositivo o se activa o desactiva.
+    pub fn apply_audio(&self, audio: &AudioSettings) {
+        let mixer = &self.inner.mixer;
+        mixer.mic.set_volume(audio.mic_volume);
+        mixer.mic.set_muted(audio.mic_muted);
+        mixer.mic.set_voice_processing(audio.voice_processing);
+        mixer.system.set_volume(audio.system_volume);
+        mixer.system.set_muted(audio.system_muted);
+        let mut sessions = self.inner.audio_sessions.lock();
+        let want_mic = audio.mic_enabled.then(|| audio.mic_device.clone());
+        let have_mic = sessions.mic.as_ref().map(|(device, _)| device.clone());
+        if want_mic != have_mic {
+            if let Some((_, old)) = sessions.mic.take() {
+                close_later(old);
+            }
+            mixer.mic.clear();
+            if let Some(device) = want_mic
+                && let Some(session) = AudioSession::start(AudioSource::Microphone(device.clone()), mixer.mic.clone())
+            {
+                sessions.mic = Some((device, Arc::new(session)));
+            }
+        }
+        if audio.system_enabled != sessions.system.is_some() {
+            if let Some(old) = sessions.system.take() {
+                close_later(old);
+            }
+            mixer.system.clear();
+            if audio.system_enabled {
+                sessions.system = AudioSession::start(AudioSource::System, mixer.system.clone()).map(Arc::new);
+            }
+        }
+    }
 
-    pub fn check_audio_devices(&self) {}
+    /// Reabre el micrófono o el audio del sistema si se desconectaron o, sin
+    /// emitir ni grabar, si cambió el dispositivo predeterminado de Windows.
+    pub fn check_audio_devices(&self) {
+        let follow_default = !(self.is_streaming() || self.is_recording());
+        let mixer = &self.inner.mixer;
+        let (mic, system) = {
+            let sessions = self.inner.audio_sessions.lock();
+            (sessions.mic.clone(), sessions.system.clone())
+        };
+        if let Some((device, session)) = mic
+            && session.needs_restart(follow_default)
+        {
+            let mut sessions = self.inner.audio_sessions.lock();
+            if sessions.mic.as_ref().is_some_and(|(_, cur)| Arc::ptr_eq(cur, &session)) {
+                log::info!("Reabriendo el micrófono ({})", device.as_deref().unwrap_or("predeterminado del sistema"));
+                if let Some((_, old)) = sessions.mic.take() {
+                    close_later(old);
+                }
+                mixer.mic.clear();
+                if let Some(fresh) = AudioSession::start(AudioSource::Microphone(device.clone()), mixer.mic.clone()) {
+                    sessions.mic = Some((device, Arc::new(fresh)));
+                }
+            }
+        }
+        if let Some(session) = system
+            && session.needs_restart(follow_default)
+        {
+            let mut sessions = self.inner.audio_sessions.lock();
+            if sessions.system.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &session)) {
+                log::info!("Reabriendo el audio del sistema");
+                if let Some(old) = sessions.system.take() {
+                    close_later(old);
+                }
+                mixer.system.clear();
+                sessions.system = AudioSession::start(AudioSource::System, mixer.system.clone()).map(Arc::new);
+            }
+        }
+    }
 
     /// Sin captura, ninguna fuente tiene imagen.
     pub fn frame_health(&self, scene: &Scene) -> Vec<(u64, FrameHealth)> {
@@ -218,7 +306,15 @@ impl Engine {
     }
 
     pub fn levels(&self) -> Levels {
-        Levels::default()
+        let mixer = &self.inner.mixer;
+        Levels {
+            mic: mixer.mic.take_peak(),
+            system: mixer.system.take_peak(),
+            master: mixer.take_master_peak(),
+            mic_live: mixer.mic.is_live(),
+            system_live: mixer.system.is_live(),
+            mic_clipping: mixer.mic.clipping(),
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -231,5 +327,11 @@ impl Engine {
 
     pub fn wait_for_outputs(&self) {}
 
-    pub fn shutdown(&self) {}
+    pub fn shutdown(&self) {
+        let mut sessions = self.inner.audio_sessions.lock();
+        sessions.mic = None;
+        sessions.system = None;
+        drop(sessions);
+        self.inner.mixer.shutdown();
+    }
 }

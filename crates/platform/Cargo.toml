@@ -36,9 +36,23 @@ objc2-video-toolbox = "0.3"
 objc2-vision = { version = "0.3", features = ["objc2-core-video", "objc2-core-foundation"] }
 objc2-web-kit = { version = "0.3", features = ["block2", "objc2-app-kit", "objc2-core-foundation"] }
 
-# Win32 / WinRT. Los backends de vídeo y audio (Direct3D 11, Media Foundation,
-# WASAPI, Windows.Graphics.Capture) se irán añadiendo aquí.
+# Win32 / WinRT. `windows-sys` para llamadas sueltas y `windows` (la misma
+# versión que usa GPUI) para las interfaces COM: WASAPI y Media Foundation.
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",

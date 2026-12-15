@@ -24,9 +24,11 @@ El objetivo del fork es **llevarlo a Windows** sin perder lo que funciona en mac
 | Compila | ✅ | ✅ (comprobado de forma cruzada; falta probarlo en un Windows real) |
 | Interfaz, escenas y ajustes | ✅ | ✅ |
 | Cuentas de Twitch/YouTube y chat | ✅ | ✅ (por probar en Windows) |
-| Captura de pantalla, ventana, cámara y micro | ✅ | ⏳ |
+| Micrófono, audio del sistema y vúmetros | ✅ | ✅ (WASAPI; por probar en Windows) |
+| Codificador de audio | ✅ (AudioToolbox) | ✅ (Media Foundation; por probar) |
+| Captura de pantalla, ventana y cámara | ✅ | ⏳ |
 | Compositor y preview | ✅ (Metal) | ⏳ (Direct3D 11) |
-| Codificador de vídeo y audio | ✅ (VideoToolbox) | ⏳ (Media Foundation) |
+| Codificador de vídeo | ✅ (VideoToolbox) | ⏳ (Media Foundation) |
 | Emitir y grabar | ✅ | ⏳ |
 
 En Windows, por ahora, «Emitir» y «Grabar» muestran un aviso: todavía no hay motor de vídeo. El plan, paso a paso, está en [docs/WINDOWS.md](docs/WINDOWS.md).
@@ -72,7 +74,7 @@ Fork de Midulive 0.4.0 (commit `577a8e7`, 14-12-2026), modificado desde el 15-12
 - El actualizador queda desactivado si no se configura (antes apuntaba a las versiones y al certificado de midudev).
 - `crates/platform` es ahora la frontera entre sistemas: mismos módulos en macOS y Windows.
 - El motor separa lo común (RTMP, FLV, MP4, mezcla de audio, Enhanced Broadcasting, estadísticas) de lo propio de cada sistema.
-- En Windows: atajos con Ctrl, registros en `%LOCALAPPDATA%\ButakeLive\Logs`, icono y datos de versión en el `.exe`, sin ventana de consola en release.
+- En Windows: micrófono y audio del sistema con WASAPI y AAC con Media Foundation; atajos con Ctrl, registros en `%LOCALAPPDATA%\ButakeLive\Logs`, icono y datos de versión en el `.exe`, sin ventana de consola en release.
 
 ## Licencia
 
