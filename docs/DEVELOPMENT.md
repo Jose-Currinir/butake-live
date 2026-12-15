@@ -1,6 +1,6 @@
 # Development
 
-Requires macOS 14 or later and stable Rust.
+Requires macOS 14 or later and stable Rust. For Windows, see [WINDOWS.md](WINDOWS.md).
 
 ```sh
 cargo run --release          # run
@@ -144,7 +144,8 @@ src/
   ui/                  GPUI interface
 vendor/gpui-pre/       GPUI 0.3.12 with performance patches (see its BUTAKE_LIVE.md)
 vendor/gpui-pre-apple/ GPUI Metal renderer with BT.709 support
-crates/platform/       safe wrappers over macOS frameworks: all `unsafe` FFI lives here
+crates/platform/       safe wrappers over the OS (macOS frameworks; Windows in src/windows/): all `unsafe` FFI lives here
+src/engine/windows/    Windows versions of core, devices, compositor and video encoder (skeleton, see WINDOWS.md)
 ```
 
 The app crate has no `unsafe` code: `src/main.rs` declares `#![forbid(unsafe_code)]`. Everything that needs it (C calls, Objective-C methods `objc2` doesn't cover yet, delegates, `CVPixelBuffer` memory) lives in `crates/platform`, with a `SAFETY` comment on every block (`cargo clippy -p butake-live-platform -- -W clippy::undocumented_unsafe_blocks`).

@@ -1,87 +1,88 @@
 <p align="center">
-  <img src="docs/icon.png" width="128" height="128" alt="Butake Live icon">
+  <img src="docs/icon.png" width="128" height="128" alt="Icono de Butake Live">
 </p>
 
 <h1 align="center">Butake Live</h1>
 
 <p align="center">
-  <b>Go live everywhere at once. Native on macOS, light on your Mac.</b><br>
-  A native alternative to OBS, written in Rust.
+  <b>Emite en todas partes a la vez. Nativo, en Rust, para macOS y (en camino) Windows.</b><br>
+  Fork de <a href="https://github.com/midudev/midulive">Midulive</a>, de midudev.
 </p>
 
-<p align="center">
-  <a href="https://github.com/midudev/butake-live/releases/latest"><b>Download for macOS</b></a>
-  &nbsp;·&nbsp;
-  <a href="docs/GUIDE.md">Guide</a>
-  &nbsp;·&nbsp;
-  <a href="docs/DEVELOPMENT.md">Build from source</a>
-</p>
+> **Based on Midulive by midudev (https://github.com/midudev/midulive)**
 
-<p align="center">
-  <img src="docs/screenshot.png" alt="Butake Live with a horizontal and a vertical canvas, streaming to YouTube, Twitch, Kick and TikTok">
-</p>
+## Qué es
 
-## Features
+Butake Live es un fork de Midulive, una alternativa nativa a OBS escrita en Rust: varias plataformas a la vez (YouTube, Twitch, Kick, TikTok, Instagram, X, Facebook o cualquier RTMP), lienzo horizontal y vertical a la vez, chat de Twitch y YouTube integrado, grabación MP4 y ajuste del bitrate a la conexión.
 
-- **Multistream** to YouTube, Twitch, Kick, Instagram, TikTok, X, Facebook or any RTMP server. Encoded once, sent everywhere; a dropped destination reconnects on its own.
-- **Horizontal and vertical at the same time**: a second 9:16 canvas with its own layout for TikTok, Instagram and YouTube Shorts.
-- **Twitch and YouTube built in**: sign in and the stream key sets itself. Both chats in one panel, stream title and category without leaving the app, Twitch Enhanced Broadcasting.
-- **Sources**: screen, window, camera, mic, images, video, text, countdowns, web pages and on-screen chat.
-- **Camera background removal** without a green screen, on the Neural Engine.
-- **Recording** to MP4 straight from the stream, no second encode. The file stays playable even if your Mac loses power.
-- **Built for long streams**: adaptive bitrate when your upload struggles, and cameras, mics and captures that recover by themselves.
-- **Updates itself**: when a new version is out, an **Update** button shows up in the title bar. One click downloads it, checks it's signed and notarized, and restarts Butake Live on it, showing what's new since the version you had. Never in the middle of a stream.
-- In **English and Spanish**.
+El objetivo del fork es **llevarlo a Windows** sin perder lo que funciona en macOS.
 
-## Light by design
+## Estado
 
-Butake Live vs OBS Studio, streaming the same scene (4K screen, 4K camera, microphone and a web overlay):
+| | macOS | Windows |
+| --- | --- | --- |
+| Compila | ✅ | ✅ (comprobado de forma cruzada; falta probarlo en un Windows real) |
+| Interfaz, escenas y ajustes | ✅ | ✅ |
+| Cuentas de Twitch/YouTube y chat | ✅ | ✅ (por probar en Windows) |
+| Captura de pantalla, ventana, cámara y micro | ✅ | ⏳ |
+| Compositor y preview | ✅ (Metal) | ⏳ (Direct3D 11) |
+| Codificador de vídeo y audio | ✅ (VideoToolbox) | ⏳ (Media Foundation) |
+| Emitir y grabar | ✅ | ⏳ |
 
-|                    | Butake Live     | OBS Studio 33 | Butake Live uses |
-| ------------------ | ------------ | ------------- | ------------- |
-| CPU (one core)     | **27 %**     | 37 %          | 27 % less     |
-| Memory             | **659 MB**   | 1,579 MB      | 58 % less     |
-| GPU time           | **73 ms/s**  | 120 ms/s      | 39 % less     |
-| Threads            | **46**       | 131           | 65 % less     |
+En Windows, por ahora, «Emitir» y «Grabar» muestran un aviso: todavía no hay motor de vídeo. El plan, paso a paso, está en [docs/WINDOWS.md](docs/WINDOWS.md).
 
-<sub>Apple M4 Max. H.264 1080p30 at 6000 kbps CBR, hardware encoder, to a local RTMP server; average of 60 s. OBS Studio 33.0.3 with the OpenGL renderer; web overlay processes included.</sub>
+## Compilar
 
-Video never touches the CPU: capture, compositing (Metal), preview and hardware encoding (VideoToolbox) share the same GPU buffers. When nothing on screen changes, nothing is redrawn. No Electron, no Chromium, no ffmpeg.
-
-## Install
-
-With [Homebrew](https://brew.sh):
+### macOS
 
 ```sh
-brew install --cask <tu-tap>/butake-live
-```
-
-Or by hand:
-
-1. Download the latest `Butake Live-…-macos-arm64.zip` from [Releases](https://github.com/midudev/butake-live/releases/latest).
-2. Unzip it and move **Butake Live** to Applications.
-3. Open it, add your stream keys in **Settings → Stream** (`⌘,`) and hold **Start Streaming**.
-
-Requires macOS 14 or later on Apple Silicon.
-
-## Build from source
-
-```sh
-git clone https://github.com/midudev/butake-live && cd butake-live
 cargo run --release
 ```
 
-Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: see [Development](docs/DEVELOPMENT.md#platform-credentials).
+Requiere macOS 14 o posterior con Apple Silicon. Más detalles en [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-## Thanks
+### Windows
 
-To [OBS Studio](https://obsproject.com) and everyone who has built it over the years. For more than a decade they have made live streaming free and open for everyone, and their work is the bar every streaming app is measured against. Butake Live is an independent project that shares no code with OBS Studio, but it owes a lot to the path they opened. Thank you.
+Requisitos: [Rust](https://rustup.rs) con la toolchain `x86_64-pc-windows-msvc` y Visual Studio 2022 Build Tools con «Desarrollo para el escritorio con C++» (MSVC y Windows SDK).
 
-## License
+```powershell
+cargo run --release
+```
 
-Butake Live is free software under the [GNU GPL v3](LICENSE), with two [additional terms](NOTICE.md):
+Más detalles en [docs/WINDOWS.md](docs/WINDOWS.md).
 
-- **Credit**: anything built from Midulive must say *"Based on Midulive by midudev"* in its About window.
-- **Name and icon**: forks need their own name and icon. See [TRADEMARKS.md](TRADEMARKS.md).
+### Credenciales de Twitch y YouTube
 
-Third-party notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Platform logos are trademarks of their owners.
+Iniciar sesión con Twitch o YouTube necesita apps OAuth propias. Ponlas en `.env.local` (git lo ignora):
+
+```sh
+BUTAKE_LIVE_TWITCH_CLIENT_ID=...
+BUTAKE_LIVE_YOUTUBE_CLIENT_ID=...
+BUTAKE_LIVE_YOUTUBE_CLIENT_SECRET=...
+```
+
+Para las actualizaciones automáticas (solo macOS por ahora) hay que fijar al compilar `BUTAKE_LIVE_REPO` (`owner/repo` de GitHub donde publicas las versiones) y `BUTAKE_LIVE_TEAM_ID` (equipo de Apple que las firma). Sin esos dos datos la app no busca actualizaciones, así que nunca instala versiones de otro proyecto.
+
+## Cambios respecto a Midulive
+
+Fork de Midulive 0.4.0 (commit `577a8e7`, 14-12-2026), modificado desde el 15-12-2026:
+
+- Nombre, icono e identificador propios (`cl.butake.live`), como exigen [NOTICE.md](NOTICE.md) y [TRADEMARKS.md](TRADEMARKS.md).
+- La ventana «Acerca de» muestra la atribución a Midulive.
+- El actualizador queda desactivado si no se configura (antes apuntaba a las versiones y al certificado de midudev).
+- `crates/platform` es ahora la frontera entre sistemas: mismos módulos en macOS y Windows.
+- El motor separa lo común (RTMP, FLV, MP4, mezcla de audio, Enhanced Broadcasting, estadísticas) de lo propio de cada sistema.
+- En Windows: atajos con Ctrl, registros en `%LOCALAPPDATA%\ButakeLive\Logs`, icono y datos de versión en el `.exe`, sin ventana de consola en release.
+
+## Licencia
+
+Software libre bajo la [GNU GPL v3](LICENSE), con los [términos adicionales](NOTICE.md) del proyecto original:
+
+- **Atribución**: todo trabajo basado en Midulive tiene que decir *"Based on Midulive by midudev"* en su ventana «Acerca de».
+- **Nombre e icono**: los forks usan nombre e icono propios. Ver [TRADEMARKS.md](TRADEMARKS.md).
+
+Copyright © 2026 Miguel Ángel Durán (midudev) por el código original. Las licencias de terceros están en [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Los logos de las plataformas son marcas de sus dueños.
+
+## Gracias
+
+A midudev por Midulive, y a [OBS Studio](https://obsproject.com) por más de una década haciendo libre la emisión en directo.

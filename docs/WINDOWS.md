@@ -1,0 +1,61 @@
+# Butake Live en Windows
+
+Estado del port, cómo compilar y qué falta, en orden.
+
+## Cómo está organizado
+
+El código de la app (`src/`) no sabe en qué sistema corre, salvo en unos pocos `#[cfg]` donde la diferencia se ve (permisos, rutas, atajos). Lo que depende del sistema vive en dos sitios:
+
+- **`crates/platform`**: todo el código `unsafe` y las llamadas al sistema. Cada módulo tiene la misma API en los dos sistemas. En macOS están los archivos de `crates/platform/src/` (frameworks de Apple) y en Windows los de `crates/platform/src/windows/` (Win32 con `windows-sys`). `platform::system` es común (CPU, memoria, idiomas, versión del sistema).
+- **`src/engine`**: el motor. Los módulos comunes son iguales en todos los sistemas: `flv`, `rtmp`, `output`, `recorder`, `audio`, `voice`, `enhanced`, `gpu`, `sys`, `keyframe`, `stats`, `device_list` y `capture`. Los que tocan GPU, captura y codificador tienen una versión por sistema con la misma API. En macOS son `src/engine/*.rs` y en Windows `src/engine/windows/*.rs`: `core`, `devices`, `compositor` y `video_encoder`. Las fuentes de navegador, el vídeo y el recorte de fondo (`browser`, `media`, `segment`) aún no existen en Windows.
+
+La app mantiene `#![forbid(unsafe_code)]`: lo nuevo para Windows que necesite `unsafe` va en `crates/platform`, con un comentario `SAFETY` en cada bloque.
+
+## Qué funciona hoy en Windows
+
+- Compila (`cargo check --target x86_64-pc-windows-msvc`). Todavía no se ha ejecutado en un Windows real.
+- Interfaz (GPUI tiene backend de Windows: `gpui-pre-windows`), escenas, fuentes, ajustes, importación desde OBS (`%APPDATA%\obs-studio`).
+- Cuentas de Twitch y YouTube, chat de los dos y comandos del chat. En Windows el chat de Twitch revisa cada 150 ms si hay mensajes por enviar, porque no hay `UnixStream::pair` para despertarlo antes (ver TODO en `src/twitch/chat.rs`).
+- Configuración en `%APPDATA%\ButakeLive\config.json` y registros en `%LOCALAPPDATA%\ButakeLive\Logs\butake-live.log`.
+- Lista de pantallas (`EnumDisplayMonitors`), prioridad de hilos, memoria del proceso, espacio libre en disco e idiomas preferidos.
+- Atajos con Ctrl en vez de ⌘.
+
+## Qué falta, en orden
+
+Cada paso deja la app usable y se puede probar por separado.
+
+1. **Probar en Windows real** lo que ya compila: arranque, interfaz, ajustes, cuentas y chat. Arreglar lo que salga.
+2. **Pruebas en Windows**: hoy `cargo test` sólo compila en macOS. Las pruebas de UI dependen de `gpui-pre-apple` y algunas del motor usan tipos de CoreVideo. Habría que dejar en Windows las de los módulos comunes (FLV, RTMP, salidas, grabación, mezcla de audio, chat, configuración).
+3. **Audio**: micrófonos con WASAPI (`platform::capture`, `engine/windows/devices.rs`), audio del sistema con WASAPI en loopback y AAC con el MFT de Media Foundation (`platform/src/windows/aac.rs`). Con esto ya funcionan los vúmetros.
+4. **Captura de vídeo**: pantallas y ventanas con Windows.Graphics.Capture (`Direct3D11CaptureFramePool`) y cámaras con Media Foundation (`IMFSourceReader`). Los fotogramas serán texturas D3D11 compartidas; `platform::cv::PixelBuffer` pasará a envolver una.
+5. **Compositor Direct3D 11** (`engine/windows/compositor.rs`): el equivalente del compositor Metal (capas, recortes, máscaras, bordes, sombras, transiciones), con salida NV12 BT.709 y textos con DirectWrite. Incluye el **preview**: GPUI en Windows dibuja con DirectX 11, así que la textura del programa se puede mostrar sin copiarla (hoy `paint_surface` sólo existe en macOS; ver TODO en `src/ui/main_view.rs`).
+6. **Codificador de vídeo** (`engine/windows/video_encoder.rs`): H.264 y HEVC por hardware con Media Foundation, usando NVENC, AMF o Quick Sync según la GPU, con entrada NV12 en D3D11 a través de `IMFDXGIDeviceManager`.
+7. **Motor** (`engine/windows/core.rs`): unir captura, compositor y codificador con los módulos comunes, que ya compilan: `output` (multistream), `rtmp`, `recorder` (MP4) y `enhanced`. Al acabar este paso, quitar `#![cfg_attr(windows, allow(dead_code))]` de `src/main.rs`.
+8. **Extras**: fuentes de navegador con WebView2, vídeo con Media Foundation, recorte de fondo con DirectML o ONNX Runtime, botones extra del ratón (`WH_MOUSE_LL`), uso de GPU por PDH y nombres de monitor con `DisplayConfigGetDeviceInfo`.
+9. **Distribución**: instalador firmado (MSIX o Inno Setup), firma Authenticode y actualizaciones propias (`src/update.rs` sólo actualiza en macOS).
+
+Para ver los puntos pendientes en el código: `git grep -n "TODO(windows)"`.
+
+## Compilar en Windows
+
+1. Instala [Rust](https://rustup.rs) (toolchain `stable-x86_64-pc-windows-msvc`).
+2. Instala Visual Studio 2022 Build Tools con la carga de trabajo «Desarrollo para el escritorio con C++» (incluye MSVC, el Windows SDK y `rc.exe`, que se usa para incrustar el icono).
+3. Clona el repositorio y ejecuta:
+
+   ```powershell
+   cargo run            # debug, con consola para ver el registro
+   cargo run --release  # sin consola
+   ```
+
+Si `aws-lc-sys` (TLS) pide NASM o CMake al compilar, instálalos (`winget install NASM.NASM Kitware.CMake`) y vuelve a compilar.
+
+## Comprobar Windows desde macOS
+
+Sin un Windows a mano, se puede comprobar que el código compila (no enlaza ni ejecuta):
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+cargo check --target x86_64-pc-windows-msvc
+```
+
+En macOS faltan dos herramientas de Windows: `llvm-rc`, que compila los recursos (icono y manifiesto de GPUI), y un compilador C con el Windows SDK, que pide `aws-lc-sys`. Para `cargo check` basta con versiones falsas que sólo crean archivos vacíos: un `llvm-rc` y un compilador en el `PATH` que creen los archivos de salida, y las variables `CC_x86_64_pc_windows_msvc`, `AR_x86_64_pc_windows_msvc` y `AWS_LC_SYS_NO_ASM=1` (este último sólo funciona en debug). Para enlazar o ejecutar hace falta un Windows de verdad (o `cargo-xwin`, que descarga el SDK de Microsoft y obliga a aceptar su licencia).
