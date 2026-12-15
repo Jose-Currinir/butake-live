@@ -281,38 +281,48 @@ fn apply_theme(cx: &mut App) {
     });
 }
 
+/// Atajo escrito para macOS (`cmd-…`) en el sistema actual: en Windows ⌘ es Ctrl.
+fn keys(mac: &'static str) -> &'static str {
+    #[cfg(windows)]
+    if mac.contains("cmd-") {
+        // Se llama una vez por atajo al arrancar: la cadena vive lo que la app.
+        return Box::leak(mac.replace("cmd-", "ctrl-").into_boxed_str());
+    }
+    mac
+}
+
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-shift-s", ToggleStream, None),
-        KeyBinding::new("cmd-shift-r", ToggleRecord, None),
-        KeyBinding::new("cmd-1", Scene1, None),
-        KeyBinding::new("cmd-2", Scene2, None),
-        KeyBinding::new("cmd-3", Scene3, None),
-        KeyBinding::new("cmd-4", Scene4, None),
-        KeyBinding::new("cmd-5", Scene5, None),
-        KeyBinding::new("cmd-6", Scene6, None),
-        KeyBinding::new("cmd-7", Scene7, None),
-        KeyBinding::new("cmd-8", Scene8, None),
-        KeyBinding::new("cmd-9", Scene9, None),
+        KeyBinding::new(keys("cmd-q"), Quit, None),
+        KeyBinding::new(keys("cmd-,"), OpenSettings, None),
+        KeyBinding::new(keys("cmd-shift-s"), ToggleStream, None),
+        KeyBinding::new(keys("cmd-shift-r"), ToggleRecord, None),
+        KeyBinding::new(keys("cmd-1"), Scene1, None),
+        KeyBinding::new(keys("cmd-2"), Scene2, None),
+        KeyBinding::new(keys("cmd-3"), Scene3, None),
+        KeyBinding::new(keys("cmd-4"), Scene4, None),
+        KeyBinding::new(keys("cmd-5"), Scene5, None),
+        KeyBinding::new(keys("cmd-6"), Scene6, None),
+        KeyBinding::new(keys("cmd-7"), Scene7, None),
+        KeyBinding::new(keys("cmd-8"), Scene8, None),
+        KeyBinding::new(keys("cmd-9"), Scene9, None),
         // En teclados donde «+» va con mayúsculas, ⌘= también agranda.
-        KeyBinding::new("cmd-+", ChatZoomIn, None),
-        KeyBinding::new("cmd-=", ChatZoomIn, None),
-        KeyBinding::new("cmd--", ChatZoomOut, None),
-        KeyBinding::new("backspace", DeleteSelected, Some("Butake Live")),
-        KeyBinding::new("delete", DeleteSelected, Some("Butake Live")),
-        KeyBinding::new("left", NudgeLeft, Some("Butake Live")),
-        KeyBinding::new("right", NudgeRight, Some("Butake Live")),
-        KeyBinding::new("up", NudgeUp, Some("Butake Live")),
-        KeyBinding::new("down", NudgeDown, Some("Butake Live")),
+        KeyBinding::new(keys("cmd-+"), ChatZoomIn, None),
+        KeyBinding::new(keys("cmd-="), ChatZoomIn, None),
+        KeyBinding::new(keys("cmd--"), ChatZoomOut, None),
+        KeyBinding::new(keys("backspace"), DeleteSelected, Some("ButakeLive")),
+        KeyBinding::new(keys("delete"), DeleteSelected, Some("ButakeLive")),
+        KeyBinding::new(keys("left"), NudgeLeft, Some("ButakeLive")),
+        KeyBinding::new(keys("right"), NudgeRight, Some("ButakeLive")),
+        KeyBinding::new(keys("up"), NudgeUp, Some("ButakeLive")),
+        KeyBinding::new(keys("down"), NudgeDown, Some("ButakeLive")),
         // En el contexto de la ventana principal: dentro de un campo de texto
         // ganan los atajos propios del campo (deshacer texto, copiar texto).
-        KeyBinding::new("cmd-z", Undo, Some("Butake Live")),
-        KeyBinding::new("cmd-shift-z", Redo, Some("Butake Live")),
-        KeyBinding::new("cmd-y", Redo, Some("Butake Live")),
-        KeyBinding::new("cmd-c", CopyItem, Some("Butake Live")),
-        KeyBinding::new("cmd-v", PasteItem, Some("Butake Live")),
+        KeyBinding::new(keys("cmd-z"), Undo, Some("ButakeLive")),
+        KeyBinding::new(keys("cmd-shift-z"), Redo, Some("ButakeLive")),
+        KeyBinding::new(keys("cmd-y"), Redo, Some("ButakeLive")),
+        KeyBinding::new(keys("cmd-c"), CopyItem, Some("ButakeLive")),
+        KeyBinding::new(keys("cmd-v"), PasteItem, Some("ButakeLive")),
     ]);
 }
 

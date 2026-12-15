@@ -7,8 +7,12 @@ use anyhow::{Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type UnixStream = no_waker::NoWaker;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -313,6 +317,7 @@ fn session(
 
 /// Espera a que `sock` tenga datos (o se cierre), a que se despierte el hilo o
 /// a que pase `timeout`. `true` sólo si hay algo que leer del socket.
+#[cfg(unix)]
 fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Duration) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let mut fds = [PollFd::new(sock, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
@@ -325,6 +330,49 @@ fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Dur
         waker.drain();
     }
     ready > 0 && !sock_events.is_empty()
+}
+
+/// En Windows no hay `UnixStream::pair`: el chat funciona sin despertador y
+/// mira la parada y los envíos cada `POLL` (lo mismo que hace en macOS si el
+/// par de sockets no se pudo crear). TODO(windows): despertar con un
+/// `WSAEVENT` (`WSAEventSelect` + `WSAWaitForMultipleEvents`).
+#[cfg(windows)]
+mod no_waker {
+    use std::io;
+
+    /// Despertador que no existe: el tipo no tiene valores.
+    pub enum NoWaker {}
+
+    impl NoWaker {
+        pub fn pair() -> io::Result<(Self, Self)> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "sin pares de sockets en Windows"))
+        }
+
+        pub fn set_nonblocking(&self, _on: bool) -> io::Result<()> {
+            match *self {}
+        }
+    }
+
+    impl io::Read for &NoWaker {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            match **self {}
+        }
+    }
+
+    impl io::Write for &NoWaker {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            match **self {}
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match **self {}
+        }
+    }
+}
+
+#[cfg(windows)]
+fn socket_ready<T>(_sock: &T, wake: &UnixStream, _waker: &Waker, _timeout: Duration) -> bool {
+    match *wake {}
 }
 
 /// Texto a enviar: una sola línea de hasta 500 caracteres; `/me` se convierte en ACTION.

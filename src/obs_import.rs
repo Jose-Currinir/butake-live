@@ -73,6 +73,12 @@ impl Machine for System {
         if !Path::new(path).is_file() {
             return None;
         }
+        #[cfg(windows)]
+        return platform::av::Asset::open(path).video_size().map(|((w, h), turn)| {
+            let (w, h) = if turn { (h, w) } else { (w, h) };
+            (w as f32, h as f32)
+        });
+        #[cfg(target_os = "macos")]
         objc2::rc::autoreleasepool(|_| {
             let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
             // Vídeos grabados en vertical: la transformación gira 90°.
@@ -86,6 +92,15 @@ impl Machine for System {
     }
 }
 
+#[cfg(windows)]
+fn system_displays() -> Vec<ObsDisplay> {
+    platform::cg::active_displays()
+        .into_iter()
+        .map(|id| ObsDisplay { id, uuid: platform::cg::display_uuid(id), pixels: platform::cg::display_size(id).unwrap_or((0, 0)) })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
 fn system_displays() -> Vec<ObsDisplay> {
     use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
 

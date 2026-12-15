@@ -10,10 +10,13 @@ publish = false
 name = "platform"
 
 [dependencies]
+log = "0.4.35"
+
+# Frameworks de Apple.
+[target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 libc = "0.2.191"
-log = "0.4.35"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-audio-toolbox = "0.3"
@@ -32,3 +35,16 @@ objc2-screen-capture-kit = "0.3"
 objc2-video-toolbox = "0.3"
 objc2-vision = { version = "0.3", features = ["objc2-core-video", "objc2-core-foundation"] }
 objc2-web-kit = { version = "0.3", features = ["block2", "objc2-app-kit", "objc2-core-foundation"] }
+
+# Win32 / WinRT. Los backends de vídeo y audio (Direct3D 11, Media Foundation,
+# WASAPI, Windows.Graphics.Capture) se irán añadiendo aquí.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }

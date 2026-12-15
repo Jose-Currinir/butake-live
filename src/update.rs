@@ -270,6 +270,12 @@ pub fn install_blocker(app: Option<&Path>) -> Option<&'static str> {
 
 /// Carpeta donde se prepara la versión nueva: tiene que estar en el mismo
 /// volumen que la app para poder intercambiarlas de una vez.
+#[cfg(windows)]
+fn staging_dir(app: &Path) -> PathBuf {
+    app.parent().unwrap_or(Path::new(".")).join(".ButakeLive-update")
+}
+
+#[cfg(target_os = "macos")]
 fn staging_dir(app: &Path) -> PathBuf {
     use std::os::unix::fs::MetadataExt;
     let parent = app.parent().unwrap_or(Path::new("/"));
@@ -351,6 +357,13 @@ const WAIT_FOR_EXIT: Duration = Duration::from_secs(120);
 /// No se cambia la app mientras está abierta: macOS compara su firma con lo que
 /// hay en disco y, si ya no coinciden, le quita los permisos (pantalla, cámara,
 /// micro) sin preguntar.
+#[cfg(windows)]
+pub fn install_when_closed(_new_app: &Path, _app: &Path) -> Result<()> {
+    // TODO(windows): instalador firmado (MSIX o Inno Setup) con su propio actualizador.
+    bail!("{}", tr("Las actualizaciones automáticas aún no existen en Windows", "Automatic updates don't exist on Windows yet"))
+}
+
+#[cfg(target_os = "macos")]
 pub fn install_when_closed(new_app: &Path, app: &Path) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe()?;
