@@ -10,12 +10,13 @@
 //! comunes (`hub`, `output`, `rtmp`, `recorder`), como en macOS.
 //!
 //! Diferencias con macOS: sin Twitch Enhanced Broadcasting (esos destinos van
-//! por RTMP normal), sin HEVC y sin recrear el codificador si falla.
+//! por RTMP normal) y sin HEVC.
 //!
 //! Lo que falta está en `docs/WINDOWS.md`.
 
 use super::audio::{Mixer, SAMPLE_RATE};
 use super::flv::{self, StreamInfo};
+use super::governor::{ADAPT_INTERVAL, Governor};
 use super::gpu::EncoderStatus;
 use super::hub::{AudioFanout, Hub};
 use super::output::{BroadcastOptions, Broadcaster, OutputWorkers};
@@ -100,10 +101,12 @@ struct Pipeline {
     kind: EncoderKind,
     hub: Arc<Hub>,
     info: StreamInfo,
+    /// Bitrate dinámico (`None` si está desactivado o es de la grabación).
+    governor: Option<Mutex<Governor>>,
 }
 
 impl Pipeline {
-    fn open(cfg: &VideoEncoderConfig, audio_kbps: u32) -> Result<Self> {
+    fn open(cfg: &VideoEncoderConfig, audio_kbps: u32, governed: bool) -> Result<Self> {
         let info = StreamInfo {
             width: cfg.width & !1,
             height: cfg.height & !1,
@@ -116,7 +119,8 @@ impl Pipeline {
         hub.push(&flv::metadata_packet(&info));
         let sink_hub = hub.clone();
         let encoder = Arc::new(VideoEncoder::new(cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
-        Ok(Self { encoder, kind: cfg.kind, hub, info })
+        let governor = governed.then(|| Mutex::new(Governor::new(cfg.bitrate_kbps, 1)));
+        Ok(Self { encoder, kind: cfg.kind, hub, info, governor })
     }
 
     fn requester(&self) -> KeyframeRequester {
@@ -214,6 +218,38 @@ fn compose_canvas(
     compositor.end();
     let alert = alert.and_then(|(quads, test)| Some((compositor.draw(size, &quads)?, test)));
     Some((program, alert))
+}
+
+/// Hilo del bitrate dinámico: cada `ADAPT_INTERVAL` mira la cola de envío de
+/// cada destino y ajusta el bitrate del codificador de su lienzo.
+fn spawn_bitrate(weak: std::sync::Weak<Inner>) {
+    let run = move || {
+        loop {
+            std::thread::sleep(ADAPT_INTERVAL);
+            let Some(inner) = weak.upgrade() else { break };
+            if inner.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let now = Instant::now();
+            let session = inner.session.lock();
+            let Some(session) = session.as_ref() else { continue };
+            for pipeline in session.pipelines.iter().flatten() {
+                let Some(governor) = &pipeline.governor else { continue };
+                let broadcaster = pipeline.hub.broadcaster.read();
+                let Some(broadcaster) = broadcaster.as_ref() else { continue };
+                let samples = broadcaster.queue_samples();
+                let current = pipeline.encoder.bitrate_kbps();
+                if let Some(kbps) = governor.lock().step(&samples, current, now)
+                    && pipeline.encoder.set_bitrate(kbps)
+                {
+                    log::info!("Bitrate dinámico: {current} → {kbps} kbps ({}×{})", pipeline.info.width, pipeline.info.height);
+                }
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("butake-live-bitrate".into()).spawn(run) {
+        log::error!("No se pudo arrancar el hilo del bitrate: {e}");
+    }
 }
 
 /// Hilo del compositor: compone los lienzos a la vista a los fps del vídeo
@@ -454,6 +490,7 @@ impl Engine {
             twitch_dests: Mutex::new(HashMap::new()),
         });
         spawn_compositor(Arc::downgrade(&inner));
+        spawn_bitrate(Arc::downgrade(&inner));
         log::info!("Motor de Windows: Direct3D 11, Media Foundation y WASAPI");
         let engine = Self { inner };
         engine.apply_audio(&config.audio);
@@ -841,7 +878,11 @@ impl Engine {
             self.set_vertical(Some((config.vertical.width, config.vertical.height)));
         }
         // Abrir el codificador tarda: fuera del cerrojo de la sesión.
-        let pipeline = Pipeline::open(&self.encoder_config(canvas, config), config.output.audio_bitrate_kbps)?;
+        let pipeline = Pipeline::open(
+            &self.encoder_config(canvas, config),
+            config.output.audio_bitrate_kbps,
+            config.output.dynamic_bitrate,
+        )?;
         let hub = pipeline.hub.clone();
         self.install(config, pipeline, |s| &mut s.pipelines[ix(canvas)])?;
         Ok(hub)
@@ -873,7 +914,7 @@ impl Engine {
             },
             ..self.encoder_config(Canvas::Main, config)
         };
-        let pipeline = Pipeline::open(&cfg, config.output.audio_bitrate_kbps)?;
+        let pipeline = Pipeline::open(&cfg, config.output.audio_bitrate_kbps, false)?;
         let opened = (pipeline.hub.clone(), pipeline.info, pipeline.requester());
         self.install(config, pipeline, |s| &mut s.recording)?;
         Ok(opened)
@@ -984,6 +1025,20 @@ impl Engine {
         Ok(())
     }
 
+    /// Baja el bitrate de un lienzo que ya emite si supera `max` (el de un
+    /// destino que se suma en pleno directo).
+    fn limit_bitrate(&self, canvas: Canvas, max: u32) {
+        let guard = self.inner.session.lock();
+        let Some(pipeline) = guard.as_ref().and_then(|s| s.pipelines[ix(canvas)].as_ref()) else { return };
+        if let Some(governor) = &pipeline.governor {
+            governor.lock().limit(max);
+        }
+        let current = pipeline.encoder.bitrate_kbps();
+        if current > max && pipeline.encoder.set_bitrate(max) {
+            log::info!("Bitrate limitado por un destino nuevo: {current} → {max} kbps");
+        }
+    }
+
     pub fn add_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
         if !self.is_streaming() {
             return Ok(());
@@ -997,6 +1052,7 @@ impl Engine {
         let hub = self.ensure_pipeline(canvas, config)?;
         self.inner.twitch_dests.lock().insert(dest.id, (canvas, dest.platform == Platform::Twitch));
         self.ensure_audio_rates(std::slice::from_ref(&dest), config)?;
+        self.limit_bitrate(canvas, dest.platform.max_bitrate_kbps());
         let requester = self.requester(canvas);
         let mut broadcaster = hub.broadcaster.write();
         match broadcaster.as_mut() {
@@ -1153,7 +1209,7 @@ impl Engine {
                     canvas,
                     kind: pipeline.kind,
                     hardware: pipeline.encoder.hardware(),
-                    detail: Some(pipeline.encoder.name().to_owned()),
+                    detail: Some(pipeline.encoder.name()),
                 });
                 if let Some(b) = pipeline.hub.broadcaster.read().as_ref() {
                     for status in b.statuses() {

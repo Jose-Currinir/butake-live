@@ -18,6 +18,7 @@ pub mod hub;
 pub mod keyframe;
 pub mod sys;
 pub mod output;
+pub mod governor;
 pub mod overlay;
 pub mod recorder;
 pub mod rtmp;

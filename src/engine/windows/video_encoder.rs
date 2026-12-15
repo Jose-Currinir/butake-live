@@ -11,9 +11,11 @@ use super::annexb;
 use super::flv::{self, MediaPacket};
 use crate::config::{EncoderKind, H264Profile, RateControl};
 use anyhow::{Result, anyhow};
-use platform::h264::{Encoded, H264Config, H264Encoder, Profile};
+use parking_lot::Mutex;
+use platform::h264::{Encoded, EncodedSink, H264Config, H264Encoder, Profile};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 pub use super::keyframe::{KeyframeNeed, KeyframeRequester};
 
@@ -33,12 +35,60 @@ pub struct VideoEncoderConfig {
 
 pub type PacketSink = Box<dyn Fn(MediaPacket) + Send + Sync>;
 
+/// Entre dos intentos de recrear el codificador.
+const REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
+/// Fallos de la GPU tras los que se pasa a codificar por software.
+const HARDWARE_FAILURES: u32 = 2;
+
 pub struct VideoEncoder {
-    encoder: H264Encoder,
+    shared: Arc<Shared>,
     bitrate_kbps: AtomicU32,
     /// Hay que forzar un keyframe en el siguiente fotograma.
     keyframe: AtomicBool,
     encoded: Arc<AtomicU64>,
+}
+
+/// Lo que comparte el codificador con el hilo que lo recrea.
+struct Shared {
+    encoder: Mutex<Arc<H264Encoder>>,
+    config: Mutex<H264Config>,
+    sink: Arc<PacketSink>,
+    encoded: Arc<AtomicU64>,
+    rebuilding: AtomicBool,
+    last_rebuild: Mutex<Option<Instant>>,
+    failures: AtomicU32,
+    /// Fotogramas que se perdieron mientras no había codificador.
+    lost: AtomicU64,
+}
+
+/// Paquetes FLV a partir de lo que sale de Media Foundation. Cada codificador
+/// nuevo vuelve a mandar su configuración (SPS y PPS).
+fn packetizer(sink: Arc<PacketSink>, counter: Arc<AtomicU64>) -> EncodedSink {
+    let mut last_config: Option<Vec<u8>> = None;
+    Box::new(move |frame: Encoded| {
+        let avcc = annexb::to_avcc(&frame.annexb);
+        let ts_ms = (frame.pts / 10_000).max(0) as u32;
+        if let Some(config) = avcc.config
+            && last_config.as_ref() != Some(&config)
+        {
+            let mut header = flv::video_sequence_header_track(&config, false, 0);
+            header.ts_ms = ts_ms;
+            sink(header);
+            last_config = Some(config);
+        }
+        // Sin configuración todavía, nadie podría decodificarlo.
+        if last_config.is_none() || avcc.data.is_empty() {
+            return;
+        }
+        let packet = flv::video_frame_track(avcc.data.len(), frame.keyframe, ts_ms, 0, false, 0, |body| {
+            body.extend_from_slice(&avcc.data);
+            true
+        });
+        if let Some(packet) = packet {
+            counter.fetch_add(1, Ordering::Relaxed);
+            sink(packet);
+        }
+    })
 }
 
 impl VideoEncoder {
@@ -62,43 +112,32 @@ impl VideoEncoder {
             cbr: cfg.real_time && cfg.rate_control == RateControl::Cbr,
         };
         let encoded = Arc::new(AtomicU64::new(0));
-        let counter = encoded.clone();
-        let mut last_config: Option<Vec<u8>> = None;
-        let on_frame = Box::new(move |frame: Encoded| {
-            let avcc = annexb::to_avcc(&frame.annexb);
-            let ts_ms = (frame.pts / 10_000).max(0) as u32;
-            if let Some(config) = avcc.config
-                && last_config.as_ref() != Some(&config)
-            {
-                let mut header = flv::video_sequence_header_track(&config, false, 0);
-                header.ts_ms = ts_ms;
-                sink(header);
-                last_config = Some(config);
-            }
-            // Sin configuración todavía, nadie podría decodificarlo.
-            if last_config.is_none() || avcc.data.is_empty() {
-                return;
-            }
-            let packet = flv::video_frame_track(avcc.data.len(), frame.keyframe, ts_ms, 0, false, 0, |body| {
-                body.extend_from_slice(&avcc.data);
-                true
-            });
-            if let Some(packet) = packet {
-                counter.fetch_add(1, Ordering::Relaxed);
-                sink(packet);
-            }
+        let sink = Arc::new(sink);
+        let encoder = H264Encoder::start(&h264, packetizer(sink.clone(), encoded.clone())).map_err(|e| anyhow!("H.264: {e}"))?;
+        let shared = Arc::new(Shared {
+            encoder: Mutex::new(Arc::new(encoder)),
+            config: Mutex::new(h264),
+            sink,
+            encoded: encoded.clone(),
+            rebuilding: AtomicBool::new(false),
+            last_rebuild: Mutex::new(None),
+            failures: AtomicU32::new(0),
+            lost: AtomicU64::new(0),
         });
-        let encoder = H264Encoder::start(&h264, on_frame).map_err(|e| anyhow!("H.264: {e}"))?;
-        Ok(Self { encoder, bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps), keyframe: AtomicBool::new(true), encoded })
+        Ok(Self { shared, bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps), keyframe: AtomicBool::new(true), encoded })
+    }
+
+    fn current(&self) -> Arc<H264Encoder> {
+        self.shared.encoder.lock().clone()
     }
 
     /// `Some(true)` si codifica la GPU.
     pub fn hardware(&self) -> Option<bool> {
-        Some(self.encoder.is_hardware())
+        Some(self.current().is_hardware())
     }
 
-    pub fn name(&self) -> &str {
-        self.encoder.name()
+    pub fn name(&self) -> String {
+        self.current().name().to_owned()
     }
 
     pub fn bitrate_kbps(&self) -> u32 {
@@ -109,8 +148,49 @@ impl VideoEncoder {
         if self.bitrate_kbps.swap(kbps, Ordering::Relaxed) == kbps {
             return false;
         }
-        self.encoder.set_bitrate(kbps);
+        self.shared.config.lock().bitrate_kbps = kbps;
+        self.current().set_bitrate(kbps);
         true
+    }
+
+    /// Si el codificador falló, lo recrea en otro hilo (como mucho cada
+    /// `REBUILD_COOLDOWN`). Tras `HARDWARE_FAILURES` fallos de la GPU, sigue
+    /// por software. El siguiente fotograma del nuevo es un keyframe.
+    fn rebuild_if_failed(&self) {
+        let shared = &self.shared;
+        if !self.current().has_failed() || shared.rebuilding.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut last = shared.last_rebuild.lock();
+            if last.is_some_and(|t| t.elapsed() < REBUILD_COOLDOWN) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        if shared.rebuilding.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.keyframe.store(true, Ordering::Relaxed);
+        let shared = shared.clone();
+        platform::process::spawn_detached("butake-live-encoder-rebuild", move || {
+            let failures = shared.failures.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut config = shared.config.lock().clone();
+            if config.hardware && failures >= HARDWARE_FAILURES {
+                log::warn!("El codificador H.264 de la GPU falló {failures} veces: se sigue por software");
+                config.hardware = false;
+                shared.config.lock().hardware = false;
+            }
+            match H264Encoder::start(&config, packetizer(shared.sink.clone(), shared.encoded.clone())) {
+                Ok(encoder) => {
+                    log::warn!("Codificador H.264 recreado ({})", encoder.name());
+                    let old = std::mem::replace(&mut *shared.encoder.lock(), Arc::new(encoder));
+                    drop(old);
+                }
+                Err(e) => log::error!("No se pudo recrear el codificador H.264: {e}"),
+            }
+            shared.rebuilding.store(false, Ordering::Release);
+        });
     }
 
     /// Un keyframe en el siguiente fotograma (`Now`) o en el siguiente GOP
@@ -123,16 +203,23 @@ impl VideoEncoder {
 
     /// Codifica un fotograma NV12 de `pts_ms` (desde que empezó la sesión).
     pub fn encode_nv12(&self, nv12: Vec<u8>, pts_ms: u64, duration_ms: u64) -> bool {
+        self.rebuild_if_failed();
+        let encoder = self.current();
+        if encoder.has_failed() {
+            self.shared.lost.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let keyframe = self.keyframe.swap(false, Ordering::Relaxed);
-        let accepted = self.encoder.submit(nv12, pts_ms as i64 * 10_000, duration_ms.max(1) as i64 * 10_000, keyframe);
+        let accepted = encoder.submit(nv12, pts_ms as i64 * 10_000, duration_ms.max(1) as i64 * 10_000, keyframe);
         if !accepted && keyframe {
             self.keyframe.store(true, Ordering::Relaxed);
         }
         accepted
     }
 
+    /// Falló y no se pudo recrear (lo intenta cada `REBUILD_COOLDOWN`).
     pub fn has_failed(&self) -> bool {
-        self.encoder.has_failed()
+        self.current().has_failed()
     }
 
     pub fn frames_encoded(&self) -> u64 {
@@ -140,6 +227,6 @@ impl VideoEncoder {
     }
 
     pub fn frames_failed(&self) -> u64 {
-        self.encoder.dropped()
+        self.current().dropped() + self.shared.lost.load(Ordering::Relaxed)
     }
 }
