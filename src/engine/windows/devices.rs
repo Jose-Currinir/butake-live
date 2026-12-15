@@ -37,13 +37,30 @@ pub fn list_shareable() -> ShareableContent {
     ShareableContent { displays, windows }
 }
 
-/// Nombre de cada pantalla. Por ahora el de dispositivo (`\\.\DISPLAY1`);
-/// TODO(windows): el nombre del monitor con `DisplayConfigGetDeviceInfo`.
+/// Nombre de cada pantalla: el del monitor (EDID) y, si Windows no lo da, el
+/// de dispositivo (`DISPLAY1`). Dos monitores iguales llevan su número detrás.
 pub fn display_names() -> HashMap<u32, String> {
-    platform::cg::active_displays()
+    let friendly = platform::cg::monitor_names();
+    let mut names: Vec<(u32, String, String)> = platform::cg::active_displays()
         .into_iter()
-        .map(|id| (id, platform::cg::display_uuid(id).trim_start_matches(r"\\.\").to_owned()))
-        .collect()
+        .map(|id| {
+            let device = platform::cg::display_uuid(id);
+            let short = device.trim_start_matches(r"\\.\").to_owned();
+            (id, friendly.get(&device).cloned().unwrap_or_else(|| short.clone()), short)
+        })
+        .collect();
+    let repeated: Vec<String> = names
+        .iter()
+        .filter(|(_, name, _)| names.iter().filter(|(_, other, _)| other == name).count() > 1)
+        .map(|(_, name, _)| name.clone())
+        .collect();
+    for (_, name, short) in &mut names {
+        if repeated.contains(name) && name != short {
+            let number = short.trim_start_matches("DISPLAY");
+            *name = format!("{name} ({number})");
+        }
+    }
+    names.into_iter().map(|(id, name, _)| (id, name)).collect()
 }
 
 pub fn main_display_id() -> u32 {

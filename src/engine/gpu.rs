@@ -106,11 +106,11 @@ fn device_utilization(registry_id: Option<u64>) -> Option<f32> {
     platform::iokit::accelerator_utilization(registry_id)
 }
 
-/// TODO(windows): uso de la GPU con los contadores de rendimiento
-/// (`\\GPU Engine(*)\\Utilization Percentage`, PDH) del adaptador D3D11.
+/// Uso de la GPU con los contadores de rendimiento de Windows (el motor más
+/// ocupado, como el Administrador de tareas).
 #[cfg(windows)]
 fn device_utilization(_registry_id: Option<u64>) -> Option<f32> {
-    None
+    platform::gpu::utilization()
 }
 
 // ---------- Diagnóstico ----------
@@ -342,8 +342,21 @@ mod tests {
 
     #[test]
     fn lee_el_uso_de_gpu() {
-        // En cualquier Mac con GPU hay un IOAccelerator con estadísticas.
-        let u = device_utilization(None).expect("uso de GPU");
-        assert!((0.0..=100.0).contains(&u));
+        // En cualquier Mac con GPU hay un IOAccelerator con estadísticas. En
+        // Windows la primera lectura del contador sólo sirve de referencia, y
+        // una máquina sin GPU (CI) puede no tenerlo.
+        #[cfg(windows)]
+        {
+            let _ = device_utilization(None);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if let Some(u) = device_utilization(None) {
+                assert!((0.0..=100.0).contains(&u));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let u = device_utilization(None).expect("uso de GPU");
+            assert!((0.0..=100.0).contains(&u));
+        }
     }
 }
