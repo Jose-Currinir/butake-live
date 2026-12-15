@@ -2182,9 +2182,20 @@ struct PreviewView {
     main: Entity<MainView>,
     engine: Engine,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Última imagen del preview subida a GPUI por lienzo (Windows), con su
+    /// número de secuencia: la anterior se quita del atlas al cambiar.
+    #[cfg(windows)]
+    images: Rc<std::cell::RefCell<[Option<(u64, std::sync::Arc<RenderImage>)>; 2]>>,
     #[cfg(test)]
     renders: usize,
     _subs: [Subscription; 2],
+}
+
+/// Imagen del preview de Windows como imagen de GPUI (que también es BGRA).
+#[cfg(windows)]
+fn preview_render_image(preview: &crate::engine::compositor::PreviewImage) -> Option<std::sync::Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(preview.width, preview.height, preview.bgra.clone())?;
+    Some(std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
 /// Alto reservado sobre cada lienzo para su nombre cuando se ven los dos.
@@ -2309,6 +2320,8 @@ impl PreviewView {
             main,
             engine,
             bounds: Rc::new(Cell::new(None)),
+            #[cfg(windows)]
+            images: Rc::default(),
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -2453,8 +2466,14 @@ impl Render for PreviewView {
         });
         let empty = m.config.active_scene().sources.is_empty();
         self.engine.preview_seen();
+        #[cfg(target_os = "macos")]
         let frames: ArrayVec<(Canvas, crate::engine::sys::PixelBuffer), 2> =
             canvases.iter().filter_map(|(c, _)| Some((*c, self.engine.preview_frame(*c)?))).collect();
+        #[cfg(windows)]
+        let previews: ArrayVec<(Canvas, std::sync::Arc<crate::engine::compositor::PreviewImage>), 2> =
+            canvases.iter().filter_map(|(c, _)| Some((*c, self.engine.preview_image(*c)?))).collect();
+        #[cfg(windows)]
+        let images = self.images.clone();
         let hide_chat = self.hide_chat_buttons(cx);
         let twitch_marks = self.twitch_marks(cx);
         let muted = cx.theme().muted_foreground;
@@ -2520,13 +2539,29 @@ impl Render for PreviewView {
                             },
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
+                                    #[cfg(target_os = "macos")]
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
-                                        #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
-                                        // TODO(windows): pintar la textura D3D11 del compositor
-                                        // (o `paint_image` con los BGRA mientras sea una copia en memoria).
-                                        #[cfg(windows)]
-                                        let _ = (rect, frame);
+                                    }
+                                    // En Windows el compositor deja el preview en memoria y se
+                                    // sube como imagen. TODO(windows): pintar la textura D3D11
+                                    // directamente, sin copia, cuando GPUI lo permita.
+                                    #[cfg(windows)]
+                                    if let Some((_, preview)) = previews.iter().find(|(c, _)| c == canvas) {
+                                        let slot = match canvas {
+                                            Canvas::Main => 0,
+                                            Canvas::Vertical => 1,
+                                        };
+                                        let mut cache = images.borrow_mut();
+                                        if cache[slot].as_ref().is_none_or(|(seq, _)| *seq != preview.seq)
+                                            && let Some(image) = preview_render_image(preview)
+                                            && let Some((_, old)) = cache[slot].replace((preview.seq, image))
+                                        {
+                                            let _ = window.drop_image(old);
+                                        }
+                                        if let Some((_, image)) = &cache[slot] {
+                                            let _ = window.paint_image(*rect, *rect, Corners::default(), image.clone(), 0, false);
+                                        }
                                     }
                                 }
                                 if rects.len() > 1 {

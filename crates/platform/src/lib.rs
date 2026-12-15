@@ -79,6 +79,9 @@ pub mod cv;
 #[path = "windows/d3d.rs"]
 pub mod d3d;
 #[cfg(windows)]
+#[path = "windows/render.rs"]
+pub mod render;
+#[cfg(windows)]
 #[path = "windows/screen.rs"]
 pub mod screen;
 #[cfg(windows)]

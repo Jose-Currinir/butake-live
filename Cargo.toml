@@ -42,6 +42,7 @@ objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
 rustix = { version = "1", features = ["event", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
+image = { version = "0.25", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
 
 [build-dependencies]

@@ -3,10 +3,11 @@
 //!
 //! Estado: guarda la escena, el chat y los ajustes que le manda la interfaz;
 //! captura el micrófono y el audio del sistema (WASAPI) hacia el `Mixer`
-//! común, y abre las pantallas, ventanas y cámaras de la escena (sus imágenes
-//! llegan a un `FrameSlot` por captura, como en macOS). Todavía no compone,
-//! no codifica vídeo y no emite: `start_stream` y `start_record` fallan con un
-//! mensaje claro.
+//! común; abre las pantallas, ventanas y cámaras de la escena (sus imágenes
+//! llegan a un `FrameSlot` por captura, como en macOS), y un hilo compone cada
+//! lienzo con Direct3D 11 para el preview mientras la ventana lo pinta.
+//! Todavía no codifica vídeo ni emite: `start_stream` y `start_record` fallan
+//! con un mensaje claro.
 //!
 //! Lo que falta, en orden (ver `docs/WINDOWS.md`):
 //! 1. Vídeos (Media Foundation) y páginas web (WebView2) como fuentes.
@@ -17,6 +18,7 @@
 
 use super::audio::Mixer;
 use super::capture::{CaptureKey, FrameSlot};
+use super::compositor::{Compositor, PreviewImage};
 use super::devices::{AudioSession, VideoSession};
 use super::stats::{FrameHealth, Levels, Stats};
 use super::sys::PixelBuffer;
@@ -56,7 +58,72 @@ struct Inner {
     captures: Mutex<HashMap<CaptureKey, CaptureEntry>>,
     /// Se conserva para que la interfaz no vea el canal cerrado; el preview
     /// avisará por aquí cuando exista el compositor D3D11.
-    _preview_tx: async_channel::Sender<()>,
+    preview_tx: async_channel::Sender<()>,
+    /// Lienzos que la interfaz muestra (el vertical sólo si está a la vista).
+    preview_canvases: Mutex<Vec<Canvas>>,
+    previews: Mutex<[Option<Arc<PreviewImage>>; 2]>,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+/// Hilo del compositor: compone los lienzos a la vista a los fps del vídeo
+/// (30 como mucho con el preview ahorrador) y deja el preview para la interfaz.
+/// Sin ventana visible no compone. Acaba al soltar el motor o en `shutdown`.
+fn spawn_compositor(weak: std::sync::Weak<Inner>) {
+    let run = move || {
+        let mut compositors: [Option<Compositor>; 2] = [None, None];
+        let mut seq = 0u64;
+        loop {
+            let Some(inner) = weak.upgrade() else { break };
+            if inner.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let video = inner.video.lock().clone();
+            let fps = if video.eco_preview { video.fps.min(30) } else { video.fps }.clamp(1, 120);
+            let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+            let started = Instant::now();
+            let visible = super::sys::now_ns().saturating_sub(inner.preview_seen_ns.load(Ordering::Relaxed)) < PREVIEW_STALE_NS;
+            if !visible {
+                drop(inner);
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            let canvases = inner.preview_canvases.lock().clone();
+            let vertical = *inner.vertical.lock();
+            let scene = inner.scene.lock().clone();
+            let slots: HashMap<CaptureKey, Arc<FrameSlot>> =
+                inner.captures.lock().iter().map(|(key, entry)| (key.clone(), entry.slot.clone())).collect();
+            let preview_sizes = *inner.preview_size.lock();
+            for canvas in canvases {
+                let size = match (canvas, vertical) {
+                    (Canvas::Main, _) => (video.width, video.height),
+                    (Canvas::Vertical, Some(size)) => size,
+                    (Canvas::Vertical, None) => continue,
+                };
+                let slot = &mut compositors[ix(canvas)];
+                if slot.is_none() {
+                    *slot = Compositor::new();
+                }
+                let Some(compositor) = slot else { continue };
+                let view = scene.for_canvas(canvas);
+                let frame_for = |kind: &SourceKind| CaptureKey::for_source(kind).and_then(|key| slots.get(&key)?.get());
+                let Some(program) = compositor.render_program(&view, size, frame_for) else { continue };
+                seq += 1;
+                let preview = compositor.render_preview(&program, preview_sizes[ix(canvas)], seq);
+                inner.previews.lock()[ix(canvas)] = preview.map(Arc::new);
+            }
+            let _ = inner.preview_tx.try_send(());
+            drop(inner);
+            if compositors.iter().all(Option::is_none) {
+                // Sin Direct3D: no reintentar a todo ritmo.
+                std::thread::sleep(Duration::from_secs(1));
+            } else if let Some(rest) = interval.checked_sub(started.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("butake-live-compositor".into()).spawn(run) {
+        log::error!("No se pudo arrancar el compositor: {e}");
+    }
 }
 
 /// Una captura de vídeo abierta para una o varias fuentes.
@@ -150,9 +217,13 @@ impl Engine {
             mixer: Mixer::start(),
             audio_sessions: Mutex::new(AudioSessions::default()),
             captures: Mutex::new(HashMap::new()),
-            _preview_tx: preview_tx,
+            preview_tx,
+            preview_canvases: Mutex::new(vec![Canvas::Main]),
+            previews: Mutex::new([None, None]),
+            stop: std::sync::atomic::AtomicBool::new(false),
         });
-        log::warn!("Motor de Windows incompleto: captura sí; composición y emisión todavía no");
+        spawn_compositor(Arc::downgrade(&inner));
+        log::warn!("Motor de Windows incompleto: captura y preview sí; codificación y emisión todavía no");
         let engine = Self { inner };
         engine.apply_audio(&config.audio);
         engine.sync_captures();
@@ -261,7 +332,9 @@ impl Engine {
         self.sync_captures();
     }
 
-    pub fn set_preview_canvases(&self, _canvases: &[Canvas]) {}
+    pub fn set_preview_canvases(&self, canvases: &[Canvas]) {
+        *self.inner.preview_canvases.lock() = canvases.to_vec();
+    }
 
     pub fn restart_capture(&self, kind: &SourceKind) {
         if let Some(key) = CaptureKey::for_source(kind) {
@@ -367,8 +440,14 @@ impl Engine {
             .collect()
     }
 
+    /// En Windows el preview llega como imagen en memoria: ver `preview_image`.
     pub fn preview_frame(&self, _canvas: Canvas) -> Option<PixelBuffer> {
         None
+    }
+
+    /// Última imagen del preview de `canvas`, para pintarla en la interfaz.
+    pub fn preview_image(&self, canvas: Canvas) -> Option<Arc<PreviewImage>> {
+        self.inner.previews.lock()[ix(canvas)].clone()
     }
 
     pub fn set_preview_size(&self, canvas: Canvas, width: u32, height: u32) {
@@ -454,6 +533,7 @@ impl Engine {
     pub fn wait_for_outputs(&self) {}
 
     pub fn shutdown(&self) {
+        self.inner.stop.store(true, Ordering::Relaxed);
         self.inner.captures.lock().clear();
         let mut sessions = self.inner.audio_sessions.lock();
         sessions.mic = None;

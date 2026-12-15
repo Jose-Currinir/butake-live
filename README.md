@@ -27,7 +27,7 @@ El objetivo del fork es **llevarlo a Windows** sin perder lo que funciona en mac
 | Micrófono, audio del sistema y vúmetros | ✅ | ✅ (WASAPI; por probar en Windows) |
 | Codificador de audio | ✅ (AudioToolbox) | ✅ (Media Foundation; por probar) |
 | Captura de pantalla, ventana y cámara | ✅ | ✅ (Graphics.Capture y Media Foundation; por probar, aún no se ve sin compositor) |
-| Compositor y preview | ✅ (Metal) | ⏳ (Direct3D 11) |
+| Compositor y preview | ✅ (Metal) | 🟡 (Direct3D 11: pantallas, ventanas, cámaras y colores; por probar) |
 | Codificador de vídeo | ✅ (VideoToolbox) | ⏳ (Media Foundation) |
 | Emitir y grabar | ✅ | ⏳ |
 
@@ -74,7 +74,7 @@ Fork de Midulive 0.4.0 (commit `577a8e7`, 14-12-2026), modificado desde el 15-12
 - El actualizador queda desactivado si no se configura (antes apuntaba a las versiones y al certificado de midudev).
 - `crates/platform` es ahora la frontera entre sistemas: mismos módulos en macOS y Windows.
 - El motor separa lo común (RTMP, FLV, MP4, mezcla de audio, Enhanced Broadcasting, estadísticas) de lo propio de cada sistema.
-- En Windows: micrófono y audio del sistema con WASAPI y AAC con Media Foundation; pantallas y ventanas con Windows.Graphics.Capture y cámaras con Media Foundation, sobre un dispositivo Direct3D 11 compartido; atajos con Ctrl, registros en `%LOCALAPPDATA%\ButakeLive\Logs`, icono y datos de versión en el `.exe`, sin ventana de consola en release.
+- En Windows: micrófono y audio del sistema con WASAPI y AAC con Media Foundation; pantallas y ventanas con Windows.Graphics.Capture y cámaras con Media Foundation, sobre un dispositivo Direct3D 11 compartido; compositor Direct3D 11 con preview; atajos con Ctrl, registros en `%LOCALAPPDATA%\ButakeLive\Logs`, icono y datos de versión en el `.exe`, sin ventana de consola en release.
 
 ## Licencia
 
