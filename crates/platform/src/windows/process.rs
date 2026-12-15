@@ -205,3 +205,20 @@ fn set_throttling(allowed: bool) {
         );
     }
 }
+
+/// ¿Está activado el ahorro de batería de Windows? (Limita la CPU y la GPU.)
+pub fn battery_saver() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    // SAFETY: estructura C de enteros: todo ceros es un valor válido.
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: rellena una estructura local.
+    (unsafe { GetSystemPowerStatus(&mut status) }) != 0 && status.SystemStatusFlag == 1
+}
+
+/// Escribe en la consola desde la que se lanzó la app (cmd, PowerShell), si
+/// la hay: la app es de ventana y no tiene consola propia.
+pub fn attach_parent_console() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: sin argumentos que validar; si no hay consola, falla y se ignora.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}

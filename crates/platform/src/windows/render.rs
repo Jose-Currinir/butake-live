@@ -8,7 +8,7 @@
 use super::cv::{Format, PixelBuffer};
 use super::d3d;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D_SHADER_MACRO, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
     D3D11_BLEND_SRC_ALPHA, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
@@ -35,6 +35,33 @@ SamplerState smp : register(s0);
 
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; float2 local : TEXCOORD1; };
 
+// Reducir mucho con un solo muestreo bilineal deja escalones y brillos (una
+// pantalla 4K en un lienzo 1080p, el lienzo en un directo de 720p). Las
+// texturas no tienen mipmaps: se promedian varias muestras bilineales que
+// cubren lo que abarca un píxel de destino (cada una ya promedia 2×2).
+float4 sample_area(float2 uv) {
+#ifdef AREA
+    float w, h;
+    tex.GetDimensions(w, h);
+    float2 dx = ddx(uv) * float2(w, h);
+    float2 dy = ddy(uv) * float2(w, h);
+    // Texels de origen por píxel de destino en cada eje de la imagen (también girada).
+    float2 span = float2(max(abs(dx.x), abs(dy.x)), max(abs(dx.y), abs(dy.y)));
+    int2 n = clamp((int2)ceil(span * 0.5), int2(1, 1), int2(4, 4));
+    if (n.x * n.y > 1) {
+        float2 stride = span / (float2)n / float2(w, h);
+        float4 sum = float4(0, 0, 0, 0);
+        [loop] for (int y = 0; y < n.y; y++) {
+            [loop] for (int x = 0; x < n.x; x++) {
+                sum += tex.SampleLevel(smp, uv + (float2(x, y) + 0.5 - (float2)n * 0.5) * stride, 0);
+            }
+        }
+        return sum / (float)(n.x * n.y);
+    }
+#endif
+    return tex.SampleLevel(smp, uv, 0);
+}
+
 V vs(uint id : SV_VertexID) {
     float2 t = float2(id & 1, id >> 1);
     V o;
@@ -52,7 +79,7 @@ V vs(uint id : SV_VertexID) {
 
 float4 ps(V i) : SV_Target {
     // Se muestrea siempre, fuera de cualquier rama (gradientes de la textura).
-    float4 sampled = tex.Sample(smp, i.uv);
+    float4 sampled = sample_area(i.uv);
     float4 c = float4(color.rgb, 1);
     if (border.a < 0.5) c = sampled;
     else if (border.a > 2.5) c = float4(sampled.a > 0 ? sampled.rgb / sampled.a : 0, sampled.a);
@@ -76,11 +103,11 @@ float4 ps(V i) : SV_Target {
 float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
 float ps_y(V i) : SV_Target {
-    return 16.0 / 255.0 + luma(tex.Sample(smp, i.uv).rgb) * 219.0 / 255.0;
+    return 16.0 / 255.0 + luma(sample_area(i.uv).rgb) * 219.0 / 255.0;
 }
 
 float2 ps_uv(V i) : SV_Target {
-    float3 c = tex.Sample(smp, i.uv).rgb;
+    float3 c = sample_area(i.uv).rgb;
     float y = luma(c);
     return 128.0 / 255.0 + float2((c.b - y) / 1.8556, (c.r - y) / 1.5748) * 224.0 / 255.0;
 }
@@ -335,7 +362,24 @@ fn plane(width: u32, height: u32, format: DXGI_FORMAT) -> windows::core::Result<
 // `Renderer` se usa desde un solo hilo a la vez (`&mut self`).
 unsafe impl Send for Renderer {}
 
+/// Compila un sombreador de píxeles con el muestreo de área y, si ese falla
+/// (un compilador antiguo), con el bilineal de siempre.
+fn compile_ps(entry: PCSTR) -> Result<Vec<u8>, String> {
+    compile_with(entry, s!("ps_4_0"), true).or_else(|e| {
+        log::warn!("Sombreador con muestreo de área no disponible ({e}): se usa el bilineal");
+        compile(entry, s!("ps_4_0"))
+    })
+}
+
 fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, String> {
+    compile_with(entry, target, false)
+}
+
+fn compile_with(entry: PCSTR, target: PCSTR, area: bool) -> Result<Vec<u8>, String> {
+    let defines = [
+        D3D_SHADER_MACRO { Name: s!("AREA"), Definition: s!("1") },
+        D3D_SHADER_MACRO { Name: PCSTR::null(), Definition: PCSTR::null() },
+    ];
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: el código fuente vive durante la llamada; los blobs son salidas
@@ -345,7 +389,8 @@ fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, String> {
             SHADER.as_ptr().cast(),
             SHADER.len(),
             s!("butake-live"),
-            None,
+            // La lista acaba en una entrada vacía; sin `AREA`, sólo esa.
+            Some(if area { defines.as_ptr() } else { defines[1..].as_ptr() }),
             None,
             entry,
             target,
@@ -368,9 +413,9 @@ impl Renderer {
     pub fn new() -> Result<Self, String> {
         let device = d3d::device().ok_or("sin Direct3D 11")?;
         let vs_code = compile(s!("vs"), s!("vs_4_0"))?;
-        let ps_code = compile(s!("ps"), s!("ps_4_0"))?;
-        let ps_y_code = compile(s!("ps_y"), s!("ps_4_0"))?;
-        let ps_uv_code = compile(s!("ps_uv"), s!("ps_4_0"))?;
+        let ps_code = compile_ps(s!("ps"))?;
+        let ps_y_code = compile_ps(s!("ps_y"))?;
+        let ps_uv_code = compile_ps(s!("ps_uv"))?;
         let create = || -> windows::core::Result<Renderer> {
             // SAFETY: descripciones válidas y salidas locales del dispositivo compartido.
             unsafe {

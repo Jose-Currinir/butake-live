@@ -702,3 +702,39 @@ fn keyframes_align_across_tracks_and_recovery_waits_for_the_next_gop() {
     }
     assert_eq!(keys, [0, 90, 300]);
 }
+
+#[cfg(test)]
+#[test]
+fn hevc_config_built_from_parameter_sets_matches_videotoolbox() {
+    // Windows arma el hvcC a partir del VPS, SPS y PPS que da Media
+    // Foundation; aquí se comprueba contra el que da VideoToolbox.
+    let pool = BufferPool::new(320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, ColorMatrix::Bt709).unwrap();
+    let cfg = VideoEncoderConfig {
+        width: 320, height: 180, fps: 30, bitrate_kbps: 800, keyframe_sec: 2,
+        kind: EncoderKind::HevcHardware, profile: H264Profile::High, rate_control: RateControl::Cbr,
+        real_time: true, quality: None,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let encoder = VideoEncoder::new(&cfg, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
+    assert!(encoder.encode(&pool.next().unwrap(), 0, 33));
+    drop(encoder);
+    let header = rx.into_iter().find(|p| p.header).expect("cabecera de secuencia");
+    // Cabecera de Enhanced RTMP: 1 byte de tipo y el FourCC «hvc1».
+    let vt = &header.data[5..];
+    let sets = super::annexb::hvcc_parameter_sets(vt);
+    assert_eq!(sets.len(), 3, "VPS, SPS y PPS");
+    let mut annexb = Vec::new();
+    for nal in &sets {
+        annexb.extend_from_slice(&[0, 0, 0, 1]);
+        annexb.extend_from_slice(nal);
+    }
+    let ours = super::annexb::to_hvcc(&annexb).config.expect("configuración");
+    // Perfil, compatibilidad, restricciones y nivel (bytes 1..13), croma y
+    // profundidad (16..19), capas temporales y longitud (21), y los conjuntos.
+    // temporalIdNested (bit 2 del 21) sale del SPS: VideoToolbox pone 0 por
+    // prudencia aunque con una sola capa el SPS lo exige a 1.
+    assert_eq!(ours[1..13], vt[1..13]);
+    assert_eq!(ours[16..19], vt[16..19]);
+    assert_eq!(ours[21] & 0x3b, vt[21] & 0x3b);
+    assert_eq!(super::annexb::hvcc_parameter_sets(&ours), sets);
+}

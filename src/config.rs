@@ -270,9 +270,8 @@ impl EncoderKind {
     #[cfg(target_os = "macos")]
     pub const ALL: [EncoderKind; 3] =
         [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
-    /// En Windows aún no hay HEVC: sólo se ofrece H.264.
     #[cfg(not(target_os = "macos"))]
-    pub const ALL: [EncoderKind; 2] = [EncoderKind::H264Hardware, EncoderKind::H264Software];
+    pub const ALL: [EncoderKind; 3] = [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
 
     #[cfg(target_os = "macos")]
     pub fn label(self) -> &'static str {
@@ -288,7 +287,7 @@ impl EncoderKind {
         match self {
             EncoderKind::H264Hardware => "Media Foundation H.264 (GPU)",
             EncoderKind::H264Software => "Media Foundation H.264 (software)",
-            EncoderKind::HevcHardware => "HEVC (todavía H.264 en Windows)",
+            EncoderKind::HevcHardware => "Media Foundation HEVC (GPU, Enhanced RTMP)",
         }
     }
 
@@ -392,10 +391,7 @@ pub enum RecordCodec {
 }
 
 impl RecordCodec {
-    #[cfg(target_os = "macos")]
     pub const ALL: [RecordCodec; 2] = [RecordCodec::Hevc, RecordCodec::H264];
-    #[cfg(not(target_os = "macos"))]
-    pub const ALL: [RecordCodec; 1] = [RecordCodec::H264];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -420,11 +416,15 @@ pub struct VideoSettings {
     pub fps: u32,
     /// Limita sólo el preview a 30 fps, también en directo.
     pub eco_preview: bool,
+    /// Windows: tarjeta gráfica con la que componer y codificar (su nombre);
+    /// vacío, la que dé Windows. Se aplica al abrir la app.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub gpu: String,
 }
 
 impl Default for VideoSettings {
     fn default() -> Self {
-        Self { width: 1920, height: 1080, fps: 30, eco_preview: true }
+        Self { width: 1920, height: 1080, fps: 30, eco_preview: true, gpu: String::new() }
     }
 }
 
@@ -933,11 +933,27 @@ impl BrowserSource {
             };
             return Some(format!("file://{path}"));
         }
+        // Windows: `C:\overlay\index.html` o una carpeta de red (`\\equipo\...`).
+        let bytes = url.as_bytes();
+        let drive = bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+        if drive || url.starts_with("\\\\") {
+            let path = url.replace('\\', "/");
+            return Some(if drive { format!("file:///{path}") } else { format!("file:{path}") });
+        }
         if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
             return Some(url.to_string());
         }
         Some(format!("https://{url}"))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn browser_urls_accept_windows_paths() {
+    let url = |u: &str| BrowserSource { url: u.into(), ..Default::default() }.resolved_url();
+    assert_eq!(url(r"C:\overlays\alertas.html").as_deref(), Some("file:///C:/overlays/alertas.html"));
+    assert_eq!(url(r"\\nas\overlays\a.html").as_deref(), Some("file://nas/overlays/a.html"));
+    assert_eq!(url("streamlabs.com/widget").as_deref(), Some("https://streamlabs.com/widget"));
 }
 
 /// Forma de la máscara de una fuente.
@@ -1922,15 +1938,6 @@ impl Config {
 
     /// Garantiza invariantes: al menos una escena, valores finitos y una escena activa válida.
     pub fn normalize(&mut self) {
-        // Configuraciones traídas de un Mac: en Windows no hay HEVC todavía.
-        if cfg!(not(target_os = "macos")) {
-            if self.output.encoder == EncoderKind::HevcHardware {
-                self.output.encoder = EncoderKind::H264Hardware;
-            }
-            if self.output.record_codec == RecordCodec::Hevc {
-                self.output.record_codec = RecordCodec::H264;
-            }
-        }
         fn finite_clamp(v: f32, default: f32, min: f32, max: f32) -> f32 {
             if v.is_finite() { v.clamp(min, max) } else { default }
         }
@@ -2204,6 +2211,40 @@ impl Config {
                 source.vertical = Some(source.layout(Canvas::Main).mapped(main, vertical));
             }
         }
+    }
+
+    /// Las fuentes de ventana cuya ventana ya no existe (el identificador
+    /// cambia al reabrir la app capturada o reiniciar el equipo) pasan a la
+    /// ventana abierta con el mismo título; si no hay, a la única de la misma
+    /// app (lo que va tras el último « - » del título, como «Bloc de notas»).
+    /// `open`: (identificador, título) de las ventanas abiertas. Devuelve si
+    /// cambió alguna.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn relink_windows(&mut self, open: &[(u32, String)]) -> bool {
+        fn app(title: &str) -> Option<&str> {
+            title.rsplit_once(" - ").map(|(_, app)| app.trim()).filter(|a| !a.is_empty())
+        }
+        let mut changed = false;
+        for source in self.scenes.iter_mut().flat_map(|s| s.sources.iter_mut()) {
+            let SourceKind::Window { window_id, title } = &mut source.kind else { continue };
+            if title.is_empty() || open.iter().any(|(id, _)| id == window_id) {
+                continue;
+            }
+            let exact = open.iter().find(|(_, t)| t == title);
+            let same_app = || {
+                let wanted = app(title)?;
+                let mut matches = open.iter().filter(|(_, t)| app(t) == Some(wanted));
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
+            };
+            if let Some((id, found)) = exact.or_else(same_app) {
+                log::info!("Fuente de ventana «{title}» enlazada de nuevo con «{found}»");
+                *window_id = *id;
+                *title = found.clone();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Alguna escena tiene fuentes que sólo salen en Twitch.
@@ -2724,4 +2765,25 @@ mod countdown_tests {
         let loaded = Config::load();
         assert_eq!(loaded.scenes[0].name, "Nueva");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn window_sources_relink_by_title_or_app() {
+    let window = |id, title: &str| Source::new("V", SourceKind::Window { window_id: id, title: title.into() }, (800, 600));
+    let mut cfg = Config::default();
+    cfg.scenes[0].sources = vec![window(1, "Juego"), window(2, "notas.txt - Bloc de notas"), window(3, "Otra"), window(4, "Vivo")];
+    let open = vec![(10, "Juego".to_string()), (11, "otro.txt - Bloc de notas".to_string()), (4, "Vivo".to_string())];
+    assert!(cfg.relink_windows(&open));
+    let ids: Vec<u32> = cfg.scenes[0]
+        .sources
+        .iter()
+        .map(|s| match &s.kind {
+            SourceKind::Window { window_id, .. } => *window_id,
+            _ => 0,
+        })
+        .collect();
+    // Por título, por app (única), sin candidato y la que sigue abierta.
+    assert_eq!(ids, vec![10, 11, 3, 4]);
+    assert!(!cfg.relink_windows(&open));
 }

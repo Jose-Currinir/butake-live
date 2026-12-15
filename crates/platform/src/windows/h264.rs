@@ -1,4 +1,4 @@
-//! Codificador H.264 con Media Foundation (el equivalente de VideoToolbox).
+//! Codificador H.264 o HEVC con Media Foundation (el equivalente de VideoToolbox).
 //!
 //! Busca los MFT de la GPU (NVENC, AMF, Quick Sync; asíncronos) y, si no hay o
 //! fallan, el de Microsoft por software (síncrono). La entrada es NV12 en
@@ -29,9 +29,9 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
-    eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFT_ENUM_ADAPTER_LUID, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_Quality, CODECAPI_AVEncCommonQuality,
+    eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
@@ -57,6 +57,20 @@ pub struct H264Config {
     pub profile: Profile,
     /// Bitrate constante (si no, medio con picos de 1,5×).
     pub cbr: bool,
+    /// Grabación a calidad constante (0–100), como en macOS. Si el
+    /// codificador no lo admite, se queda en bitrate medio.
+    pub quality: Option<u32>,
+    /// En directo: sin cola de fotogramas en el codificador. Al grabar puede
+    /// mirar por delante y comprimir mejor.
+    pub low_latency: bool,
+    /// HEVC (H.265, perfil Main) en vez de H.264. `profile` no se usa.
+    pub hevc: bool,
+}
+
+impl H264Config {
+    fn codec(&self) -> &'static str {
+        if self.hevc { "HEVC" } else { "H.264" }
+    }
 }
 
 /// Un fotograma codificado.
@@ -115,6 +129,7 @@ impl H264Encoder {
         let failed = Arc::new(AtomicBool::new(false));
         let thread_failed = failed.clone();
         let frame_bytes = cfg.width as usize * cfg.height as usize * 3 / 2;
+        let codec = cfg.codec();
         let cfg = cfg.clone();
         let spare = Spare::default();
         let thread_spare = spare.clone();
@@ -136,7 +151,7 @@ impl H264Encoder {
                 encoder.spare = Some(thread_spare);
                 let result = if encoder.is_async { encoder.run_async(&rx, &mut sink) } else { encoder.run_sync(&rx, &mut sink) };
                 if let Err(e) = result {
-                    log::error!("El codificador H.264 ({}) falló: {e}", encoder.name);
+                    log::error!("El codificador {} ({}) falló: {e}", cfg.codec(), encoder.name);
                     thread_failed.store(true, Ordering::Relaxed);
                 }
                 encoder.close();
@@ -144,14 +159,14 @@ impl H264Encoder {
             .map_err(|e| e.to_string())?;
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok((name, hardware))) => {
-                log::info!("Codificador H.264: {name} ({})", if hardware { "hardware" } else { "software" });
+                log::info!("Codificador {codec}: {name} ({})", if hardware { "hardware" } else { "software" });
                 Ok(Self { tx: std::sync::Mutex::new(Some(tx)), thread: std::sync::Mutex::new(Some(thread)), name, hardware, failed, dropped: Arc::default(), frame_bytes, spare })
             }
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
             }
-            Err(_) => Err("el codificador H.264 no respondió".into()),
+            Err(_) => Err(format!("el codificador {codec} no respondió")),
         }
     }
 
@@ -236,8 +251,9 @@ struct Mft {
     spare: Option<Spare>,
 }
 
-fn activates(flags: MFT_ENUM_FLAG) -> Vec<IMFActivate> {
-    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+fn activates(flags: MFT_ENUM_FLAG, hevc: bool) -> Vec<IMFActivate> {
+    let subtype = if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
     let mut array: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
     // SAFETY: MFTEnumEx devuelve `count` activadores en un arreglo de
@@ -254,13 +270,19 @@ fn activates(flags: MFT_ENUM_FLAG) -> Vec<IMFActivate> {
     }
 }
 
+/// La GPU de un codificador por hardware (`MFT_ENUM_ADAPTER_LUID`).
+fn adapter_luid(activate: &IMFActivate) -> Option<u64> {
+    // SAFETY: lectura de un atributo del activador.
+    unsafe { activate.GetUINT64(&MFT_ENUM_ADAPTER_LUID).ok() }
+}
+
 fn friendly_name(activate: &IMFActivate) -> String {
     let mut value = PWSTR::null();
     let mut len = 0u32;
     // SAFETY: cadena de CoTaskMemAlloc que se copia y se libera.
     unsafe {
         if activate.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut value, &mut len).is_err() || value.is_null() {
-            return "H.264".into();
+            return "Media Foundation".into();
         }
         let name = String::from_utf16_lossy(std::slice::from_raw_parts(value.0, len as usize));
         CoTaskMemFree(Some(value.0 as *const _));
@@ -268,9 +290,9 @@ fn friendly_name(activate: &IMFActivate) -> String {
     }
 }
 
-/// ¿Trae `annexb` algún SPS (NAL de tipo 7)?
-fn has_sps(annexb: &[u8]) -> bool {
-    annexb.windows(4).any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && w[3] & 0x1f == 7)
+/// ¿Trae `annexb` algún SPS (NAL de tipo 7 en H.264, 33 en HEVC)?
+fn has_sps(annexb: &[u8], hevc: bool) -> bool {
+    annexb.windows(4).any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && if hevc { (w[3] >> 1) & 0x3f == 33 } else { w[3] & 0x1f == 7 })
 }
 
 fn pack(hi: u32, lo: u32) -> u64 {
@@ -282,22 +304,27 @@ impl Mft {
         super::aac::startup().map_err(|hr| format!("Media Foundation: {hr:#x}"))?;
         let mut candidates = Vec::new();
         if cfg.hardware {
-            candidates.extend(activates(MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0)));
+            let mut hardware = activates(MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0), cfg.hevc);
+            // Primero el de la GPU con la que se compone (portátiles con dos).
+            if let Some(luid) = super::d3d::device().map(|d| d.luid) {
+                hardware.sort_by_key(|a| adapter_luid(a) != Some(luid));
+            }
+            candidates.extend(hardware);
         }
-        candidates.extend(activates(MFT_ENUM_FLAG(MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0)));
+        candidates.extend(activates(MFT_ENUM_FLAG(MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0), cfg.hevc));
         let mut errors = Vec::new();
         for activate in candidates {
             let name = friendly_name(&activate);
             match Self::configure(activate, name.clone(), cfg) {
                 Ok(mft) => return Ok(mft),
                 Err(e) => {
-                    log::warn!("Codificador H.264 «{name}» descartado: {e}");
+                    log::warn!("Codificador {} «{name}» descartado: {e}", cfg.codec());
                     errors.push(format!("{name}: {e}"));
                 }
             }
         }
         if errors.is_empty() {
-            Err("no hay ningún codificador H.264 en este equipo".into())
+            Err(format!("no hay ningún codificador {} en este equipo", cfg.codec()))
         } else {
             Err(errors.join("; "))
         }
@@ -324,14 +351,22 @@ impl Mft {
                 let bps = cfg.bitrate_kbps.max(100) * 1000;
                 if let Some(codec) = &codec {
                     // No todos los codificadores admiten todo: lo que no, se ignora.
-                    let mode = if cfg.cbr { eAVEncCommonRateControlMode_CBR } else { eAVEncCommonRateControlMode_PeakConstrainedVBR };
-                    let _ = codec.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(mode.0 as u32));
+                    let quality = cfg.quality.filter(|_| !cfg.cbr).is_some_and(|q| {
+                        codec
+                            .SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32))
+                            .and_then(|()| codec.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(q.min(100))))
+                            .is_ok()
+                    });
+                    if !quality {
+                        let mode = if cfg.cbr { eAVEncCommonRateControlMode_CBR } else { eAVEncCommonRateControlMode_PeakConstrainedVBR };
+                        let _ = codec.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(mode.0 as u32));
+                    }
                     let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps));
                     if !cfg.cbr {
                         let _ = codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(bps / 2 * 3));
                     }
                     let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
-                    let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+                    let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(cfg.low_latency));
                     // Antes de los tipos: algunos codificadores (el de Microsoft)
                     // sólo atienden lo que se fija antes de `SetOutputType`.
                     let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(cfg.gop_frames.max(1)));
@@ -342,17 +377,18 @@ impl Mft {
                 let rate = pack(cfg.fps.max(1), 1);
                 let out_type = MFCreateMediaType()?;
                 out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                out_type.SetGUID(&MF_MT_SUBTYPE, if cfg.hevc { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 })?;
                 out_type.SetUINT32(&MF_MT_AVG_BITRATE, bps)?;
                 out_type.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
                 out_type.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
                 out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
                 let profile = match cfg.profile {
-                    Profile::Baseline => eAVEncH264VProfile_Base,
-                    Profile::Main => eAVEncH264VProfile_Main,
-                    Profile::High => eAVEncH264VProfile_High,
+                    _ if cfg.hevc => eAVEncH265VProfile_Main_420_8.0,
+                    Profile::Baseline => eAVEncH264VProfile_Base.0,
+                    Profile::Main => eAVEncH264VProfile_Main.0,
+                    Profile::High => eAVEncH264VProfile_High.0,
                 };
-                out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)?;
+                out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
                 // Color en el flujo (VUI): sin esto, algunos reproductores
                 // suponen BT.601 y los colores salen algo desviados.
                 for (key, value) in [
@@ -489,8 +525,9 @@ impl Mft {
             let keyframe = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
             let pts = sample.GetSampleTime().unwrap_or(0);
             let mut annexb = annexb;
-            if keyframe && !has_sps(&annexb) {
-                // Algunos codificadores sólo dan SPS y PPS en el tipo de salida.
+            if keyframe && !has_sps(&annexb, self.cfg.hevc) {
+                // Algunos codificadores sólo dan los parámetros (SPS, PPS y,
+                // en HEVC, VPS) en el tipo de salida.
                 if let Ok(header) = self.sequence_header() {
                     annexb.splice(0..0, header);
                 }

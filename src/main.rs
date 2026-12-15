@@ -18,7 +18,6 @@ mod engine;
 mod logging;
 mod oauth;
 mod obs_import;
-#[cfg(target_os = "macos")]
 mod selftest;
 mod twitch;
 mod update;
@@ -57,6 +56,14 @@ fn main() {
     }
     if flag(&args, "--import-obs") {
         std::process::exit(obs_import::cli(&args));
+    }
+    // Windows: la app no tiene consola; la prueba escribe en la de quien la lanzó.
+    #[cfg(windows)]
+    if flag(&args, "--selftest") {
+        platform::process::attach_parent_console();
+        let code = selftest::run(&args);
+        logging::flush();
+        std::process::exit(code);
     }
     #[cfg(target_os = "macos")]
     if flag(&args, "--selftest") {

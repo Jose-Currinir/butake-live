@@ -1,11 +1,12 @@
-//! Codificador de vídeo en Windows: H.264 con Media Foundation
-//! (`platform::h264`), por la GPU si se puede y si no por software.
+//! Codificador de vídeo en Windows: H.264 o HEVC con Media Foundation
+//! (`platform::h264`), por la GPU si se puede y si no por software. Si el
+//! equipo no tiene codificador HEVC, sigue en H.264 (`is_hevc` lo dice).
 //!
 //! Recibe NV12 en memoria (el compositor lo convierte en la GPU) y entrega
 //! paquetes FLV como el de macOS. Sin fotogramas B (DTS = PTS).
 //!
-//! TODO(windows): HEVC (hvcC a partir de VPS, SPS y PPS); entrada NV12 en
-//! texturas D3D11 con `IMFDXGIDeviceManager`, sin pasar por la memoria.
+//! TODO(windows): entrada NV12 en texturas D3D11 con `IMFDXGIDeviceManager`,
+//! sin pasar por la memoria.
 
 use super::annexb;
 use super::flv::{self, MediaPacket};
@@ -31,6 +32,8 @@ pub struct VideoEncoderConfig {
     pub rate_control: RateControl,
     /// `true` en directo; `false` en grabación local.
     pub real_time: bool,
+    /// Grabación a calidad constante (0..1, como VideoToolbox en macOS).
+    pub quality: Option<f32>,
 }
 
 pub type PacketSink = Box<dyn Fn(MediaPacket) + Send + Sync>;
@@ -63,15 +66,15 @@ struct Shared {
 
 /// Paquetes FLV a partir de lo que sale de Media Foundation. Cada codificador
 /// nuevo vuelve a mandar su configuración (SPS y PPS).
-fn packetizer(sink: Arc<PacketSink>, counter: Arc<AtomicU64>) -> EncodedSink {
+fn packetizer(sink: Arc<PacketSink>, counter: Arc<AtomicU64>, hevc: bool) -> EncodedSink {
     let mut last_config: Option<Vec<u8>> = None;
     Box::new(move |frame: Encoded| {
-        let avcc = annexb::to_avcc(&frame.annexb);
+        let avcc = if hevc { annexb::to_hvcc(&frame.annexb) } else { annexb::to_avcc(&frame.annexb) };
         let ts_ms = (frame.pts / 10_000).max(0) as u32;
         if let Some(config) = avcc.config
             && last_config.as_ref() != Some(&config)
         {
-            let mut header = flv::video_sequence_header_track(&config, false, 0);
+            let mut header = flv::video_sequence_header_track(&config, hevc, 0);
             header.ts_ms = ts_ms;
             sink(header);
             last_config = Some(config);
@@ -80,7 +83,7 @@ fn packetizer(sink: Arc<PacketSink>, counter: Arc<AtomicU64>) -> EncodedSink {
         if last_config.is_none() || avcc.data.is_empty() {
             return;
         }
-        let packet = flv::video_frame_track(avcc.data.len(), frame.keyframe, ts_ms, 0, false, 0, |body| {
+        let packet = flv::video_frame_track(avcc.data.len(), frame.keyframe, ts_ms, 0, hevc, 0, |body| {
             body.extend_from_slice(&avcc.data);
             true
         });
@@ -93,10 +96,7 @@ fn packetizer(sink: Arc<PacketSink>, counter: Arc<AtomicU64>) -> EncodedSink {
 
 impl VideoEncoder {
     pub fn new(cfg: &VideoEncoderConfig, sink: PacketSink) -> Result<Self> {
-        if cfg.kind.is_hevc() {
-            log::warn!("HEVC todavía no está disponible en Windows: se codifica en H.264");
-        }
-        let h264 = H264Config {
+        let mut h264 = H264Config {
             // NV12 necesita ancho y alto pares.
             width: cfg.width & !1,
             height: cfg.height & !1,
@@ -110,10 +110,21 @@ impl VideoEncoder {
                 H264Profile::High => Profile::High,
             },
             cbr: cfg.real_time && cfg.rate_control == RateControl::Cbr,
+            quality: cfg.quality.filter(|_| !cfg.real_time).map(|q| (q.clamp(0.0, 1.0) * 100.0).round() as u32),
+            low_latency: cfg.real_time,
+            hevc: cfg.kind.is_hevc(),
         };
         let encoded = Arc::new(AtomicU64::new(0));
         let sink = Arc::new(sink);
-        let encoder = H264Encoder::start(&h264, packetizer(sink.clone(), encoded.clone())).map_err(|e| anyhow!("H.264: {e}"))?;
+        let encoder = match H264Encoder::start(&h264, packetizer(sink.clone(), encoded.clone(), h264.hevc)) {
+            Ok(encoder) => encoder,
+            Err(e) if h264.hevc => {
+                log::warn!("Sin codificador HEVC en este equipo ({e}): se codifica en H.264");
+                h264.hevc = false;
+                H264Encoder::start(&h264, packetizer(sink.clone(), encoded.clone(), false)).map_err(|e| anyhow!("H.264: {e}"))?
+            }
+            Err(e) => return Err(anyhow!("H.264: {e}")),
+        };
         let shared = Arc::new(Shared {
             encoder: Mutex::new(Arc::new(encoder)),
             config: Mutex::new(h264),
@@ -138,6 +149,11 @@ impl VideoEncoder {
 
     pub fn name(&self) -> String {
         self.current().name().to_owned()
+    }
+
+    /// Si codifica en HEVC (puede ser H.264 aunque se pidiera HEVC).
+    pub fn is_hevc(&self) -> bool {
+        self.shared.config.lock().hevc
     }
 
     pub fn bitrate_kbps(&self) -> u32 {
@@ -177,17 +193,17 @@ impl VideoEncoder {
             let failures = shared.failures.fetch_add(1, Ordering::Relaxed) + 1;
             let mut config = shared.config.lock().clone();
             if config.hardware && failures >= HARDWARE_FAILURES {
-                log::warn!("El codificador H.264 de la GPU falló {failures} veces: se sigue por software");
+                log::warn!("El codificador de vídeo de la GPU falló {failures} veces: se sigue por software");
                 config.hardware = false;
                 shared.config.lock().hardware = false;
             }
-            match H264Encoder::start(&config, packetizer(shared.sink.clone(), shared.encoded.clone())) {
+            match H264Encoder::start(&config, packetizer(shared.sink.clone(), shared.encoded.clone(), config.hevc)) {
                 Ok(encoder) => {
-                    log::warn!("Codificador H.264 recreado ({})", encoder.name());
+                    log::warn!("Codificador de vídeo recreado ({})", encoder.name());
                     let old = std::mem::replace(&mut *shared.encoder.lock(), Arc::new(encoder));
                     drop(old);
                 }
-                Err(e) => log::error!("No se pudo recrear el codificador H.264: {e}"),
+                Err(e) => log::error!("No se pudo recrear el codificador de vídeo: {e}"),
             }
             shared.rebuilding.store(false, Ordering::Release);
         });

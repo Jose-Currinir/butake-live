@@ -142,6 +142,14 @@ pub fn list_devices(video: bool) -> Vec<Device> {
     })
 }
 
+/// Nombre de un dispositivo aunque esté desenchufado (Windows recuerda los
+/// endpoints que conoció).
+pub fn device_name_by_id(id: &str) -> Option<String> {
+    // SAFETY: búsqueda de un endpoint por su id; COM inicializado en `enumerator`.
+    let device = enumerator().and_then(|e| unsafe { e.GetDevice(&HSTRING::from(id)) }).ok()?;
+    Some(device_name(&device)).filter(|name| !name.is_empty())
+}
+
 /// Micrófono predeterminado de Windows (Configuración → Sonido → Entrada).
 pub fn default_device(video: bool) -> Option<Device> {
     let flow = flow(video)?;

@@ -11,11 +11,12 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MINIMUM_DISPLAY_APERTURE, MFVideoArea, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_ROTATION,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION,
     MF_SOURCE_READERF_ERROR, MFAudioFormat_Float, MFCreateAttributes, MFCreateMediaType,
     MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_RGB32,
 };
-use windows::core::HSTRING;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::core::{GUID, HSTRING};
 
 /// Tamaño (ancho, alto) y si hay que girarlo 90°.
 pub type Geometry = ((f64, f64), bool);
@@ -198,6 +199,28 @@ impl Pass {
 
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
+    }
+
+    /// Salta a `at` (desde el principio del archivo). Media Foundation va al
+    /// fotograma clave anterior: lo que sale antes de `at` llega tarde y se salta.
+    pub fn seek(&mut self, at: Duration) -> bool {
+        if at.is_zero() {
+            return true;
+        }
+        let position = PROPVARIANT::from((at.as_nanos() / 100).min(i64::MAX as u128) as i64);
+        // SAFETY: GUID_NULL = unidades de 100 ns; la variante vive durante la llamada.
+        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &position) }.is_ok()
+    }
+
+    /// Lo que dura el archivo, si lo declara.
+    pub fn duration(&self) -> Option<Duration> {
+        // SAFETY: lectura de un atributo de la fuente; la variante es propia.
+        let value = unsafe {
+            self.reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+        }
+        .ok()?;
+        let ticks = u64::try_from(&value).ok()?;
+        (ticks > 0).then(|| Duration::from_nanos(ticks.saturating_mul(100)))
     }
 
     pub fn has_video(&self) -> bool {

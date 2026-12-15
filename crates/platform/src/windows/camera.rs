@@ -99,7 +99,8 @@ pub struct CameraCapture {
 
 impl CameraCapture {
     /// Abre la cámara `id`. Espera (como mucho 5 s) a que la cámara acepte el formato.
-    pub fn start(id: &str, sink: FrameSink) -> Result<Self, String> {
+    /// `want`: alto y fps del lienzo, para elegir el formato de la cámara.
+    pub fn start(id: &str, want: (u32, u32), sink: FrameSink) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -108,7 +109,7 @@ impl CameraCapture {
             .name("butake-live-camera".into())
             .spawn(move || {
                 super::capture::com_init();
-                let reader = match open(&id) {
+                let reader = match open(&id, want) {
                     Ok(opened) => {
                         let _ = ready_tx.send(Ok(()));
                         opened
@@ -169,10 +170,13 @@ fn unpack(value: u64) -> (u32, u32) {
     ((value >> 32) as u32, value as u32)
 }
 
-/// Mejor formato nativo: hasta 1080p, y entre los del mayor tamaño, el de más
-/// fps (como mucho 60). Así se evita el 4K a 5 fps de muchas webcams.
-fn best_native(reader: &IMFSourceReader) -> Option<IMFMediaType> {
-    let mut best: Option<((u64, u32, u8), IMFMediaType)> = None;
+/// Formato nativo para un lienzo de `want` (alto, fps): el mayor que no pasa
+/// de ese alto (ni de 1080p), con los fps más cercanos a los del lienzo. Si
+/// ninguno cabe, el más pequeño. Así se evita el 4K a 5 fps de muchas webcams
+/// y no se decodifica un 1080p para un lienzo de 720p.
+fn best_native(reader: &IMFSourceReader, want: (u32, u32)) -> Option<IMFMediaType> {
+    let (want_height, want_fps) = (want.0.clamp(360, 1080), want.1.clamp(15, 60));
+    let mut best: Option<((bool, bool, i64, u32, u8), IMFMediaType)> = None;
     for index in 0..512 {
         // SAFETY: se recorren los tipos nativos hasta que no hay más.
         let Ok(media_type) = (unsafe { reader.GetNativeMediaType(VIDEO_STREAM, index) }) else { break };
@@ -193,7 +197,12 @@ fn best_native(reader: &IMFSourceReader) -> Option<IMFMediaType> {
             Some(s) if s == MFVideoFormat_MJPG => 0,
             _ => 1,
         };
-        let score = ((w as u64) * (h as u64), fps.min(60), cost);
+        let area = i64::from(w) * i64::from(h);
+        let fits = h <= want_height;
+        // Fluido antes que grande (muchas dan 1080p sólo a 5 fps en YUY2);
+        // después, el mayor y con los fps más cercanos a los del lienzo.
+        let smooth = fps >= want_fps.min(24);
+        let score = (fits, smooth, if fits { area } else { -area }, fps.min(want_fps), cost);
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
             best = Some((score, media_type));
         }
@@ -201,7 +210,7 @@ fn best_native(reader: &IMFSourceReader) -> Option<IMFMediaType> {
     best.map(|(_, media_type)| media_type)
 }
 
-fn open(id: &str) -> Result<Reader, String> {
+fn open(id: &str, want: (u32, u32)) -> Result<Reader, String> {
     let (_, activate) = devices().into_iter().find(|(camera, _)| camera.id == id).ok_or("la cámara no está conectada")?;
     let open = || -> windows::core::Result<Reader> {
         // SAFETY: activador y objetos de Media Foundation de este hilo.
@@ -215,7 +224,7 @@ fn open(id: &str) -> Result<Reader, String> {
             // El procesador de vídeo convierte NV12/YUY2/MJPEG a RGB32.
             attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
             let reader = MFCreateSourceReaderFromMediaSource(&source, &attributes)?;
-            if let Some(native) = best_native(&reader) {
+            if let Some(native) = best_native(&reader, want) {
                 let _ = reader.SetCurrentMediaType(VIDEO_STREAM, None, &native);
             }
             let current = reader.GetCurrentMediaType(VIDEO_STREAM)?;

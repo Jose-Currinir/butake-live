@@ -151,6 +151,12 @@ pub struct MainView {
     /// Micros y predeterminado leídos en segundo plano (ver `tick`), y si hay
     /// una lectura en curso.
     device_probe: std::sync::Arc<parking_lot::Mutex<Option<(Vec<DeviceInfo>, Option<DeviceInfo>)>>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Windows: ventanas abiertas (identificador y título), leídas en segundo
+    /// plano para volver a enlazar fuentes de ventana tras reiniciar.
+    open_windows: std::sync::Arc<parking_lot::Mutex<Option<Vec<(u32, String)>>>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    windows_checked: Option<std::time::Instant>,
     probing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     save_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) enumerating_devices: bool,
@@ -286,6 +292,8 @@ impl MainView {
             dirty: false,
             saving: Default::default(),
             device_probe: Default::default(),
+            open_windows: Default::default(),
+            windows_checked: None,
             probing: Default::default(),
             save_failed: Default::default(),
             enumerating_devices: false,
@@ -321,6 +329,8 @@ impl MainView {
 
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
         self.sync_displays(cx);
+        #[cfg(windows)]
+        self.relink_windows(cx);
         let stats = self.engine.stats();
         // Los dispositivos se consultan en segundo plano: AVFoundation puede
         // tardar mientras se conecta uno (Bluetooth, USB) y aquí congelaría la
@@ -352,6 +362,8 @@ impl MainView {
         let changed = stats.streaming != self.stats.streaming
             || stats.recording != self.stats.recording
             || stats.frames_failed != self.stats.frames_failed
+            // Windows: para avisar si se pierde la GPU (`Shell` lo observa).
+            || (cfg!(windows) && stats.gpu.renderer != self.stats.gpu.renderer)
             || mics != self.mics
             || default_mic != self.default_mic
             || running != self.running_countdowns;
@@ -1453,6 +1465,42 @@ impl MainView {
         pages
     }
 
+    /// Windows: una ventana capturada cambia de identificador al reabrirse; se
+    /// busca la misma por su título (ver `Config::relink_windows`).
+    #[cfg(windows)]
+    fn relink_windows(&mut self, cx: &mut Context<Self>) {
+        let open = self.open_windows.lock().take();
+        if let Some(open) = open
+            && self.config.relink_windows(&open)
+        {
+            self.settings_changed(cx);
+        }
+        let windows: Vec<u32> = self
+            .config
+            .scenes
+            .iter()
+            .flat_map(|s| &s.sources)
+            .filter_map(|s| match &s.kind {
+                SourceKind::Window { window_id, title } if !title.is_empty() => Some(*window_id),
+                _ => None,
+            })
+            .collect();
+        let due = self.windows_checked.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3));
+        if windows.is_empty() || !due {
+            return;
+        }
+        self.windows_checked = Some(std::time::Instant::now());
+        let slot = self.open_windows.clone();
+        cx.background_spawn(async move {
+            let open: Vec<(u32, String)> = devices::list_shareable().windows.into_iter().map(|w| (w.id, w.title)).collect();
+            // Sólo si falta alguna: así no se toca la configuración sin motivo.
+            if windows.iter().any(|id| !open.iter().any(|(o, _)| o == id)) {
+                *slot.lock() = Some(open);
+            }
+        })
+        .detach();
+    }
+
     /// Abre `live_pages` en una ventana nueva de Helium.
     fn open_live_pages(&self, window: &mut Window, cx: &mut Context<Self>) {
         let pages = self.live_pages(cx);
@@ -1577,6 +1625,8 @@ pub struct Shell {
     chat_panel: Entity<LivePanel>,
     /// Panel de chat a la derecha del preview (alguna cuenta conectada y panel no oculto).
     show_chat: bool,
+    /// La GPU llegó a componer (`Some(false)`) y se perdió después (`Some(true)`, ya avisado).
+    gpu_lost: Option<bool>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -1626,6 +1676,36 @@ impl Shell {
                 }
             }),
             cx.observe(&meters, |_, _, cx| cx.notify()),
+            // Windows reinició el controlador de la GPU (actualización, cuelgue):
+            // el dispositivo no vuelve a dibujar y la imagen queda congelada o en
+            // negro. Se dice qué pasa y qué hacer, una vez.
+            cx.observe_in(&main, window, |this: &mut Self, main, window, cx| {
+                use crate::engine::gpu::Renderer;
+                if !cfg!(windows) {
+                    return;
+                }
+                let failed = match &main.read(cx).stats.gpu.renderer {
+                    Renderer::Failed => true,
+                    Renderer::Pending => return,
+                    _ => false,
+                };
+                match (this.gpu_lost, failed) {
+                    (None, false) => this.gpu_lost = Some(false),
+                    (Some(false), true) => {
+                        this.gpu_lost = Some(true);
+                        window.push_notification(
+                            Notification::error(tr(
+                                "Windows reinició el controlador de la tarjeta gráfica y la imagen ya no se actualiza. Cierra y vuelve a abrir Butake Live para seguir (tu configuración está guardada).",
+                                "Windows restarted the graphics driver and the picture no longer updates. Close and reopen Butake Live to continue (your settings are saved).",
+                            ))
+                            .title(tr("Se perdió la tarjeta gráfica", "Graphics card lost"))
+                            .autohide(false),
+                            cx,
+                        );
+                    }
+                    _ => {}
+                }
+            }),
         ];
         // Al cambiar de app con ⌘ pulsado no llega la suelta de la tecla.
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
@@ -1683,7 +1763,7 @@ impl Shell {
 
         Self {
             close_state: CloseState::Open, main, top, preview, dock, status, meters, meter_slots,
-            chat_panel, show_chat, focus, _subs,
+            chat_panel, show_chat, gpu_lost: None, focus, _subs,
         }
     }
 }
@@ -3186,12 +3266,22 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
         );
     }
     let scene = config.active_scene();
+    // Traído de un Mac: quitar el fondo (Vision) aún no existe en Windows.
+    if cfg!(windows) {
+        for source in scene.sources.iter().filter(|s| s.visible && s.effects.remove_background) {
+            problems.push(trf!(
+                "«{}» tiene «Quitar fondo», que Windows aún no hace: se verá con su fondo.",
+                "“{}” has “Remove background”, which Windows can't do yet: it will show its background.",
+                source.name
+            ));
+        }
+    }
     for (id, state) in health {
         let Some(source) = scene.sources.iter().find(|s| s.id == *id) else { continue };
         match state {
             FrameHealth::Missing if cfg!(windows) && matches!(source.kind, SourceKind::Browser(_)) => problems.push(trf!(
-                "«{}» es una página web: Windows aún no las muestra.",
-                "“{}” is a web page: Windows doesn't show them yet.",
+                "«{}» no carga: revisa la dirección. Si ninguna página carga, instala el «Runtime de WebView2» de Microsoft.",
+                "“{}” doesn't load: check the address. If no page loads, install Microsoft's “WebView2 Runtime”.",
                 source.name
             )),
             FrameHealth::Missing if cfg!(windows) && matches!(source.kind, SourceKind::Camera { .. }) => problems.push(trf!(
@@ -3392,10 +3482,6 @@ impl Dock {
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
                     .item(item(tr("Alertas de Twitch", "Twitch alerts"), super::twitch_glyph(), dialogs::NewSource::TwitchAlerts));
-                // Las páginas web (WebView2) aún no existen en Windows: no se ofrecen.
-                if cfg!(windows) {
-                    return menu;
-                }
                 menu.item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
             },
         );

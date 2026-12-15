@@ -203,14 +203,13 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
         ))
         .children(encoder_rows)
         .child(row(tr("Uso de GPU", "GPU usage"), usage.0, usage.1))
-        // Windows no da esos datos: las filas no se muestran.
-        .when(cfg!(target_os = "macos"), |el| {
-            el.child(row(tr("Temperatura", "Temperature"), thermal.0.into(), Some(thermal.1))).child(row(
-                tr("Bajo consumo", "Low Power Mode"),
-                if s.gpu.low_power_mode { tr("Activado", "On").into() } else { tr("Desactivado", "Off").into() },
-                Some(if s.gpu.low_power_mode { Level::Warn } else { Level::Ok }),
-            ))
-        })
+        // Windows no da la temperatura: la fila no se muestra.
+        .when(cfg!(target_os = "macos"), |el| el.child(row(tr("Temperatura", "Temperature"), thermal.0.into(), Some(thermal.1))))
+        .child(row(
+            if cfg!(windows) { tr("Ahorro de batería", "Battery saver") } else { tr("Bajo consumo", "Low Power Mode") },
+            if s.gpu.low_power_mode { tr("Activado", "On").into() } else { tr("Desactivado", "Off").into() },
+            Some(if s.gpu.low_power_mode { Level::Warn } else { Level::Ok }),
+        ))
 }
 
 fn encoder_name(kind: EncoderKind, status: Option<&EncoderStatus>) -> String {

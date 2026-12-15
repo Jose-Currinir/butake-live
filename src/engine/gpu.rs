@@ -78,6 +78,10 @@ impl GpuSampler {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
+            #[cfg(windows)]
+            {
+                self.low_power_mode = platform::process::battery_saver();
+            }
             #[cfg(target_os = "macos")]
             objc2::rc::autoreleasepool(|_| {
                 let info = NSProcessInfo::processInfo();
@@ -258,16 +262,35 @@ pub fn diagnose(
     if gpu.low_power_mode {
         out.push(Finding {
             level: Level::Warn,
-            title: tr("Modo de bajo consumo activado", "Low Power Mode is on").into(),
-            why: tr(
-                "macOS limita el rendimiento de la GPU y la CPU para ahorrar batería.",
-                "macOS limits GPU and CPU performance to save battery.",
-            )
+            title: if cfg!(windows) {
+                tr("Ahorro de batería activado", "Battery saver is on")
+            } else {
+                tr("Modo de bajo consumo activado", "Low Power Mode is on")
+            }
             .into(),
-            fix: tr(
-                "Desactívalo en Ajustes del Sistema → Batería (o conecta el cargador si sólo se activa con batería).",
-                "Turn it off in System Settings → Battery (or plug in the charger if it only turns on while on battery).",
-            )
+            why: if cfg!(windows) {
+                tr(
+                    "Windows limita el rendimiento de la GPU y la CPU para ahorrar batería.",
+                    "Windows limits GPU and CPU performance to save battery.",
+                )
+            } else {
+                tr(
+                    "macOS limita el rendimiento de la GPU y la CPU para ahorrar batería.",
+                    "macOS limits GPU and CPU performance to save battery.",
+                )
+            }
+            .into(),
+            fix: if cfg!(windows) {
+                tr(
+                    "Desactívalo en Configuración → Sistema → Energía y batería (o conecta el cargador).",
+                    "Turn it off in Settings → System → Power & battery (or plug in the charger).",
+                )
+            } else {
+                tr(
+                    "Desactívalo en Ajustes del Sistema → Batería (o conecta el cargador si sólo se activa con batería).",
+                    "Turn it off in System Settings → Battery (or plug in the charger if it only turns on while on battery).",
+                )
+            }
             .into(),
             action: Some(Fix::OpenBatterySettings),
         });

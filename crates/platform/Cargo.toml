@@ -41,7 +41,11 @@ objc2-web-kit = { version = "0.3", features = ["block2", "objc2-app-kit", "objc2
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Foundation",
+    "Foundation_Numerics",
     "Graphics_Capture",
+    "System",
+    "UI",
+    "UI_Composition",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Win32_Graphics_Direct2D",
@@ -67,6 +71,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_Multimedia",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Performance",
@@ -75,6 +80,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 windows-numerics = "0.3"
+# Páginas web como fuente (WebView2, el motor de Edge que trae Windows).
+webview2-com = "0.39"
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_Display",
     "Win32_System_Power",

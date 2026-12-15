@@ -295,6 +295,13 @@ impl AudioInput {
         self.peak.take()
     }
 
+    /// Tiempo desde la última muestra (`None` si aún no llegó ninguna).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn idle_for(&self) -> Option<std::time::Duration> {
+        let last = self.last_push_ns.load(Ordering::Relaxed);
+        (last != 0).then(|| std::time::Duration::from_nanos(super::sys::now_ns().saturating_sub(last)))
+    }
+
     pub fn is_live(&self) -> bool {
         let last = self.last_push_ns.load(Ordering::Relaxed);
         last != 0 && super::sys::now_ns().saturating_sub(last) < 500_000_000

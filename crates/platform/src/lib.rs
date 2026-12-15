@@ -79,6 +79,9 @@ pub mod cv;
 #[path = "windows/d3d.rs"]
 pub mod d3d;
 #[cfg(windows)]
+#[path = "windows/web.rs"]
+pub mod web;
+#[cfg(windows)]
 #[path = "windows/gpu.rs"]
 pub mod gpu;
 #[cfg(windows)]

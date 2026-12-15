@@ -780,7 +780,7 @@ impl Importer<'_> {
                             css: s["css"].as_str().map(str::to_string).unwrap_or_else(|| crate::config::BROWSER_DEFAULT_CSS.into()),
                         };
                         if cfg!(windows) {
-                            self.note(format!("«{name}»: página web importada, pero Windows aún no muestra páginas web (se verá vacía)"));
+                            self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) entra con el audio del escritorio"));
                         } else {
                             self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) no se captura"));
                         }

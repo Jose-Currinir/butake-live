@@ -471,6 +471,57 @@ fn choice<T: Clone + PartialEq + 'static>(
     })
 }
 
+/// Windows: con qué tarjeta gráfica se compone y codifica (portátiles con dos).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gpu_group(main: &Entity<MainView>, chosen: &str, renderer: &crate::engine::gpu::Renderer, cx: &App) -> Div {
+    #[cfg(windows)]
+    let adapters = crate::engine::devices::gpu_adapters();
+    #[cfg(not(windows))]
+    let adapters: Vec<String> = Vec::new();
+    let mut options: Vec<(String, String)> = vec![(tr("Automática (la que elija Windows)", "Automatic (Windows decides)").into(), String::new())];
+    options.extend(adapters.iter().map(|name| (name.clone(), name.clone())));
+    if !chosen.is_empty() && !adapters.iter().any(|a| a == chosen) {
+        options.push((trf!("{chosen} (no está)", "{chosen} (not found)"), chosen.to_owned()));
+    }
+    let in_use = match renderer {
+        crate::engine::gpu::Renderer::Direct3D { name } => Some(name.clone()),
+        _ => None,
+    };
+    let hint: SharedString = match in_use {
+        Some(name) => trf!(
+            "Ahora: {name}. Se aplica al volver a abrir Butake Live. En portátiles con dos tarjetas, la dedicada rinde más; la integrada gasta menos batería.",
+            "Now: {name}. Applies when you reopen Butake Live. On laptops with two cards, the dedicated one is faster; the integrated one saves battery."
+        )
+        .into(),
+        None => tr(
+            "Se aplica al volver a abrir Butake Live. En portátiles con dos tarjetas, la dedicada rinde más; la integrada gasta menos batería.",
+            "Applies when you reopen Butake Live. On laptops with two cards, the dedicated one is faster; the integrated one saves battery.",
+        )
+        .into(),
+    };
+    group(
+        tr("Tarjeta gráfica", "Graphics card"),
+        [h_flex()
+            .gap_6()
+            .px_4()
+            .py_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_sm().child(tr("Componer y codificar con", "Composite and encode with")))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(hint)),
+            )
+            .child(choice("gpu", main, options, chosen.to_owned(), false, |m, name, cx| {
+                m.config.video.gpu = name;
+                m.settings_changed(cx);
+            }))
+            .into_any_element()],
+        cx,
+    )
+}
+
 /// Título de un grupo de ajustes, en mayúsculas sobre su tarjeta.
 fn group_title(title: &'static str, cx: &App) -> Div {
     div().px_1().text_xs().font_semibold().text_color(cx.theme().muted_foreground).child(title.to_uppercase())
@@ -1210,6 +1261,7 @@ impl SettingsView {
                 cx,
             ))
             .child(group(tr("Lienzo vertical", "Vertical canvas"), vertical_rows, cx))
+            .when(cfg!(windows), |el| el.child(gpu_group(main, &video.gpu, &m.stats.gpu.renderer, cx)))
             .child(group(
                 tr("Vista previa", "Preview"),
                 [row(
@@ -1397,10 +1449,17 @@ impl SettingsView {
                         ),
                         row(
                             tr("Códec", "Codec"),
-                            Some(tr(
-                                "HEVC da mejor nitidez en texto y archivos más ligeros. H.264 ofrece la máxima compatibilidad.",
-                                "HEVC gives sharper text and smaller files. H.264 offers the widest compatibility.",
-                            )),
+                            Some(if cfg!(windows) {
+                                tr(
+                                    "HEVC da mejor nitidez en texto y archivos más ligeros, pero Windows sólo lo reproduce con las «Extensiones de vídeo HEVC». H.264 se abre en cualquier parte. Sin codificador HEVC en la tarjeta gráfica, se graba en H.264.",
+                                    "HEVC gives sharper text and smaller files, but Windows only plays it with the “HEVC Video Extensions”. H.264 opens anywhere. Without an HEVC encoder on the graphics card, it records in H.264.",
+                                )
+                            } else {
+                                tr(
+                                    "HEVC da mejor nitidez en texto y archivos más ligeros. H.264 ofrece la máxima compatibilidad.",
+                                    "HEVC gives sharper text and smaller files. H.264 offers the widest compatibility.",
+                                )
+                            }),
                             choice(
                                 "record-codec",
                                 &main,

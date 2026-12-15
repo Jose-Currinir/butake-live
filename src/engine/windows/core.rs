@@ -79,6 +79,9 @@ struct Inner {
     /// Dispositivo con el que compone el compositor y muestreo del uso de GPU.
     renderer: Mutex<Renderer>,
     gpu: Mutex<GpuSampler>,
+    /// Si alguien usa la imagen de las fuentes (preview visible, emisión o
+    /// grabación). Los vídeos dejan de decodificar la imagen mientras no.
+    consuming: Arc<std::sync::atomic::AtomicBool>,
     cpu: Mutex<CpuSampler>,
     /// Ticks que el compositor no llegó a componer mientras se emitía o grababa.
     frames_lagged: AtomicU64,
@@ -117,18 +120,19 @@ struct Pipeline {
 
 impl Pipeline {
     fn open(cfg: &VideoEncoderConfig, audio_kbps: u32, governed: bool) -> Result<Self> {
+        let hub = Arc::new(Hub::default());
+        let sink_hub = hub.clone();
+        // No da nada hasta el primer fotograma: los metadatos van antes igualmente.
+        let encoder = Arc::new(VideoEncoder::new(cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
         let info = StreamInfo {
             width: cfg.width & !1,
             height: cfg.height & !1,
             fps: cfg.fps,
             video_kbps: cfg.bitrate_kbps,
             audio_kbps,
-            hevc: false,
+            hevc: encoder.is_hevc(),
         };
-        let hub = Arc::new(Hub::default());
         hub.push(&flv::metadata_packet(&info));
-        let sink_hub = hub.clone();
-        let encoder = Arc::new(VideoEncoder::new(cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
         let governor = governed.then(|| Mutex::new(Governor::new(cfg.bitrate_kbps, 1)));
         Ok(Self { encoder, kind: cfg.kind, hub, info, governor })
     }
@@ -323,6 +327,7 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                 last_poke = Instant::now();
                 let _ = inner.preview_tx.try_send(());
             }
+            inner.consuming.store(visible || encoding.is_some(), Ordering::Relaxed);
             if !visible && encoding.is_none() {
                 drop(inner);
                 std::thread::sleep(Duration::from_millis(100));
@@ -349,6 +354,10 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
             cycle += 1;
             fps_frames += 1;
             published = false;
+            // Modo ahorro: el preview a 30 fps como mucho también en directo
+            // (la emisión y la grabación siguen a todos los fps).
+            let eco_step = if video.eco_preview && encoding.is_some() { u64::from(fps.div_ceil(30)) } else { 1 };
+            let preview_due = index.is_multiple_of(eco_step);
             let window = now.saturating_duration_since(fps_window);
             if window >= Duration::from_secs(1) {
                 let measured = fps_frames as f32 / window.as_secs_f32();
@@ -485,7 +494,7 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                 let in_preview = visible && inner.preview_canvases.lock().contains(&canvas);
                 if !in_preview {
                     preview_settle[i] = 3;
-                } else if preview_settle[i] > 0 {
+                } else if preview_settle[i] > 0 && preview_due {
                     preview_settle[i] -= 1;
                     seq += 1;
                     let shown = alert.as_ref().map_or(&program, |(image, _)| image);
@@ -524,15 +533,26 @@ struct CaptureEntry {
     last_attempt: Instant,
     /// Sólo en vídeos: silencio y bucle, que se ajustan sin reiniciar.
     video: Option<Arc<VideoControl>>,
+    /// Cámaras: desde cuándo nadie usa la imagen, si se detuvo por eso, y el
+    /// último fotograma visto (para notar que se ha colgado).
+    idle_since: Option<Instant>,
+    parked: bool,
+    last_frame: (u64, Instant),
 }
 
 /// Entre dos intentos de reabrir una captura que falló.
 const CAPTURE_RETRY: Duration = Duration::from_secs(3);
+/// Tiempo seguido sin nadie que use la imagen (ventana oculta, sin emitir ni
+/// grabar) tras el que se detiene una cámara: se apaga su piloto. Al volver a
+/// usarse se reanuda sola.
+const CAMERA_IDLE_STOP: Duration = Duration::from_secs(30);
+/// Una cámara abierta que no entrega imagen en este tiempo se da por colgada.
+const CAMERA_STALLED: Duration = Duration::from_secs(3);
 
 impl CaptureEntry {
-    fn open(key: CaptureKey, fps: u32, mixer: &Mixer) -> Self {
+    fn open(key: CaptureKey, want: (u32, u32), mixer: &Mixer, consuming: &Arc<std::sync::atomic::AtomicBool>) -> Self {
         let video = matches!(key, CaptureKey::Video(_)).then(|| {
-            let control = Arc::new(VideoControl::default());
+            let control = Arc::new(VideoControl::new(consuming.clone()));
             mixer.add_input(&control.audio);
             control
         });
@@ -542,19 +562,23 @@ impl CaptureEntry {
             opening: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_attempt: Instant::now(),
             video,
+            idle_since: None,
+            parked: false,
+            last_frame: (0, Instant::now()),
         };
-        entry.start(key, fps);
+        entry.start(key, want);
         entry
     }
 
-    fn start(&self, key: CaptureKey, fps: u32) {
+    /// `want`: alto y fps del lienzo.
+    fn start(&self, key: CaptureKey, want: (u32, u32)) {
         if self.opening.swap(true, Ordering::AcqRel) {
             return;
         }
         let (slot, session, opening) = (self.slot.clone(), self.session.clone(), self.opening.clone());
         let control = self.video.clone();
         platform::process::spawn_detached("butake-live-open-capture", move || {
-            let opened = VideoSession::start(&key, slot, fps, control);
+            let opened = VideoSession::start(&key, slot, want, control);
             // Si la fuente se quitó mientras tanto, nadie más tiene `session` y
             // la captura se cierra al salir de aquí.
             let previous = std::mem::replace(&mut *session.lock(), opened);
@@ -564,8 +588,78 @@ impl CaptureEntry {
     }
 
     /// Sin sesión (o con una que falló) y sin otro intento en curso.
+    /// Cámara: la detiene tras un rato sin uso, la reanuda al volver a usarse
+    /// y la reabre si se cuelga. `true` si ya se ocupó de ella.
+    fn camera_idle(&mut self, key: &CaptureKey, consuming: bool, now: Instant, want: (u32, u32)) -> bool {
+        if !consuming {
+            let since = *self.idle_since.get_or_insert(now);
+            if !self.parked && now.duration_since(since) >= CAMERA_IDLE_STOP && !self.opening.load(Ordering::Acquire) {
+                log::info!("Cámara sin uso: se detiene hasta que vuelva a verse ({key:?})");
+                self.parked = true;
+                if let Some(session) = self.session.lock().take() {
+                    platform::process::spawn_detached("butake-live-close-capture", move || drop(session));
+                }
+            }
+            return self.parked;
+        }
+        self.idle_since = None;
+        if std::mem::take(&mut self.parked) {
+            self.last_attempt = now;
+            self.last_frame = (self.slot.generation(), now);
+            self.start(key.clone(), want);
+            return true;
+        }
+        // Abierta pero sin imagen nueva desde hace un rato: colgada (otra app
+        // la tomó, el controlador se atascó). Se reabre.
+        let generation = self.slot.generation();
+        // Abriéndose (puede tardar segundos): el plazo cuenta desde que abre.
+        if self.opening.load(Ordering::Acquire) {
+            self.last_frame = (generation, now);
+            return false;
+        }
+        if generation != self.last_frame.0 {
+            self.last_frame = (generation, now);
+        } else if now.duration_since(self.last_frame.1) >= CAMERA_STALLED
+            && !self.opening.load(Ordering::Acquire)
+            && self.session.lock().as_ref().is_some_and(|s| !s.has_failed())
+        {
+            log::warn!("La cámara no entrega imagen desde hace {} s: se reabre", CAMERA_STALLED.as_secs());
+            self.last_frame = (generation, now);
+            self.last_attempt = now;
+            if let Some(session) = self.session.lock().take() {
+                platform::process::spawn_detached("butake-live-close-capture", move || drop(session));
+            }
+            self.start(key.clone(), want);
+            return true;
+        }
+        false
+    }
+
     fn needs_reopen(&self) -> bool {
         !self.opening.load(Ordering::Acquire) && self.session.lock().as_ref().is_none_or(VideoSession::has_failed)
+    }
+}
+
+/// Capturas que conviene tener abiertas en directo aunque no se vean: las que
+/// tardan en dar su primera imagen (pantallas, ventanas y cámaras). Los vídeos
+/// y las páginas no: sonarían o gastarían sin verse.
+fn standby_captures(scenes: &[Scene], vertical: bool) -> Vec<CaptureKey> {
+    let mut keys: Vec<CaptureKey> = Vec::new();
+    for source in scenes.iter().flat_map(|s| &s.sources).filter(|s| shown(s, vertical)) {
+        if let Some(key) = CaptureKey::for_source(&source.kind)
+            .filter(|k| !matches!(k, CaptureKey::Video(_) | CaptureKey::Browser(_)) && !keys.contains(k))
+        {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+impl Inner {
+    /// Alto y fps del lienzo principal, para lo que piden las capturas.
+    fn capture_want(&self) -> (u32, u32) {
+        let video = self.video.lock();
+        (video.height.min(video.width), video.fps.max(1))
     }
 }
 
@@ -598,11 +692,16 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(config: &Config) -> (Self, async_channel::Receiver<()>) {
+        // Antes de crear el dispositivo Direct3D (lo crea el primer uso).
+        platform::d3d::prefer(&config.video.gpu);
         let (preview_tx, preview_rx) = async_channel::bounded(1);
+        // El lienzo vertical, ya al arrancar (si no, su preview sale vacío
+        // hasta tocar los ajustes).
+        let vertical = config.vertical.enabled.then_some((config.vertical.width, config.vertical.height));
         let inner = Arc::new(Inner {
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
             video: Mutex::new(config.video.clone()),
-            vertical: Mutex::new(None),
+            vertical: Mutex::new(vertical),
             transition: Mutex::new(config.transition),
             preview_size: Mutex::new([(1280, 720), (720, 1280)]),
             preview_seen_ns: AtomicU64::new(0),
@@ -617,6 +716,7 @@ impl Engine {
             previews: Mutex::new([None, None]),
             frames_lagged: AtomicU64::new(0),
             renderer: Mutex::new(Renderer::Pending),
+            consuming: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             gpu: Mutex::new(GpuSampler::default()),
             cpu: Mutex::new(CpuSampler::default()),
             render_fps: std::sync::atomic::AtomicU32::new(0),
@@ -629,7 +729,7 @@ impl Engine {
             record_path: Mutex::new(None),
             record_error: Mutex::new(None),
             active_transition: Mutex::new(None),
-            standby: Mutex::new(Vec::new()),
+            standby: Mutex::new(standby_captures(&config.scenes, vertical.is_some())),
             native_sizes: Mutex::new(HashMap::new()),
             chat_rects: Mutex::new([None, None]),
             twitch_dests: Mutex::new(HashMap::new()),
@@ -654,7 +754,11 @@ impl Engine {
     }
 
     pub fn wants_chat_feed(&self) -> bool {
-        self.inner.scene.lock().sources.iter().any(|s| matches!(s.kind, SourceKind::ChatFeed(_)))
+        let vertical = self.inner.vertical.lock().is_some();
+        let wanted = |scene: &Scene| {
+            scene.sources.iter().any(|s| matches!(s.kind, SourceKind::ChatFeed(_)) && shown(s, vertical))
+        };
+        wanted(&self.inner.scene.lock()) || self.inner.active_transition.lock().as_ref().is_some_and(|t| wanted(&t.from))
     }
 
     pub fn chat_messages(&self) -> Arc<Vec<crate::config::ChatMessage>> {
@@ -697,7 +801,7 @@ impl Engine {
         let scene = self.inner.scene.lock().clone();
         let from = self.inner.active_transition.lock().as_ref().map(|t| t.from.clone());
         let vertical = self.inner.vertical.lock().is_some();
-        let fps = self.inner.video.lock().fps.max(1);
+        let want = self.inner.capture_want();
         let mut needed: Vec<CaptureKey> = Vec::new();
         for source in scene.sources.iter().chain(from.iter().flat_map(|s| &s.sources)).filter(|s| shown(s, vertical)) {
             if let Some(key) = CaptureKey::for_source(&source.kind).filter(|k| !needed.contains(k)) {
@@ -719,7 +823,7 @@ impl Engine {
             platform::process::spawn_detached("butake-live-close-capture", move || drop(removed));
         }
         for key in needed {
-            captures.entry(key.clone()).or_insert_with(|| CaptureEntry::open(key, fps, &self.inner.mixer));
+            captures.entry(key.clone()).or_insert_with(|| CaptureEntry::open(key, want, &self.inner.mixer, &self.inner.consuming));
         }
         // Varias fuentes pueden compartir un vídeo: suena si alguna no está
         // silenciada y se repite si alguna lo pide.
@@ -744,15 +848,20 @@ impl Engine {
     /// Reabre las capturas que fallaron (ventana cerrada y vuelta a abrir,
     /// cámara reconectada), como mucho cada `CAPTURE_RETRY`.
     fn check_captures(&self) {
-        let fps = self.inner.video.lock().fps.max(1);
+        let want = self.inner.capture_want();
         let now = Instant::now();
+        let consuming = self.inner.consuming.load(Ordering::Relaxed);
         for (key, entry) in self.inner.captures.lock().iter_mut() {
-            if matches!(key, CaptureKey::Video(_) | CaptureKey::Browser(_)) {
+            // Los vídeos reintentan solos; las páginas se reabren si su proceso muere.
+            if matches!(key, CaptureKey::Video(_)) {
+                continue;
+            }
+            if matches!(key, CaptureKey::Camera(_)) && entry.camera_idle(key, consuming, now, want) {
                 continue;
             }
             if now.duration_since(entry.last_attempt) >= CAPTURE_RETRY && entry.needs_reopen() {
                 entry.last_attempt = now;
-                entry.start(key.clone(), fps);
+                entry.start(key.clone(), want);
             }
         }
     }
@@ -761,15 +870,7 @@ impl Engine {
     /// abiertas (no los vídeos ni las páginas, que se reinician al verse).
     pub fn set_scenes(&self, scenes: &[Scene]) {
         let vertical = self.inner.vertical.lock().is_some();
-        let mut keys: Vec<CaptureKey> = Vec::new();
-        for source in scenes.iter().flat_map(|s| &s.sources).filter(|s| shown(s, vertical)) {
-            if let Some(key) = CaptureKey::for_source(&source.kind)
-                .filter(|k| !matches!(k, CaptureKey::Video(_) | CaptureKey::Browser(_)) && !keys.contains(k))
-            {
-                keys.push(key);
-            }
-        }
-        *self.inner.standby.lock() = keys;
+        *self.inner.standby.lock() = standby_captures(scenes, vertical);
     }
 
     pub fn set_source_geometry(&self, id: u64, canvas: Canvas, rect: crate::config::Rect, crop: crate::config::Crop) {
@@ -802,10 +903,26 @@ impl Engine {
             next.height = current.height;
             next.fps = current.fps;
         }
+        let restart = (current.fps, current.height.min(current.width)) != (next.fps, next.height.min(next.width));
         *current = next;
+        drop(current);
+        // Las capturas piden sus fotogramas al ritmo del lienzo: con otros
+        // fps se vuelven a abrir.
+        if restart {
+            let old: Vec<CaptureEntry> = self.inner.captures.lock().drain().map(|(_, v)| v).collect();
+            if !old.is_empty() {
+                platform::process::spawn_detached("butake-live-close-capture", move || drop(old));
+            }
+            self.sync_captures();
+        }
     }
 
+    /// Activa (con su tamaño) o desactiva el lienzo vertical. Mientras se
+    /// emite en vertical no cambia.
     pub fn set_vertical(&self, size: Option<(u32, u32)>) {
+        if self.inner.session.lock().as_ref().is_some_and(|s| s.pipelines[1].is_some()) {
+            return;
+        }
         *self.inner.vertical.lock() = size;
         self.sync_captures();
     }
@@ -1062,6 +1179,7 @@ impl Engine {
             profile: out.profile,
             rate_control: out.rate_control,
             real_time: true,
+            quality: None,
         }
     }
 
@@ -1103,11 +1221,8 @@ impl Engine {
             profile: H264Profile::High,
             rate_control: RateControl::Abr,
             real_time: false,
-            kind: if config.output.record_codec.encoder_kind() == EncoderKind::H264Software {
-                EncoderKind::H264Software
-            } else {
-                EncoderKind::H264Hardware
-            },
+            quality: config.output.record_quality.vt_quality(),
+            kind: config.output.record_codec.encoder_kind(),
             ..self.encoder_config(Canvas::Main, config)
         };
         let pipeline = Pipeline::open(&cfg, config.output.audio_bitrate_kbps, false)?;
@@ -1143,9 +1258,10 @@ impl Engine {
         Ok(())
     }
 
-    fn broadcast_options(config: &Config) -> BroadcastOptions {
+    fn broadcast_options(&self, canvas: Canvas, config: &Config) -> BroadcastOptions {
+        let hevc = self.inner.session.lock().as_ref().and_then(|s| s.pipelines[ix(canvas)].as_ref()).is_some_and(|p| p.info.hevc);
         BroadcastOptions {
-            hevc: false,
+            hevc,
             auto_reconnect: config.output.auto_reconnect,
             max_reconnect_attempts: None,
             video_tracks: 1,
@@ -1200,7 +1316,7 @@ impl Engine {
             let broadcaster = Broadcaster::start(
                 self.inner.output_workers.clone(),
                 dests,
-                Self::broadcast_options(config),
+                self.broadcast_options(*canvas, config),
                 headers,
                 self.requester(*canvas),
             );
@@ -1258,7 +1374,7 @@ impl Engine {
                 *broadcaster = Some(Broadcaster::start(
                     self.inner.output_workers.clone(),
                     std::slice::from_ref(&dest),
-                    Self::broadcast_options(config),
+                    self.broadcast_options(canvas, config),
                     headers,
                     requester,
                 ));

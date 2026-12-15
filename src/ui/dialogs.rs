@@ -1156,7 +1156,8 @@ impl SourceEditor {
                             .child(Input::new(&fields.size[1]).prefix(div().text_xs().child(tr("Al", "H"))))
                             .child(fps),
                     )
-                    .child(
+                    // En Windows la página sólo entrega imagen cuando cambia: no hace falta.
+                    .when(cfg!(target_os = "macos"), |el| el.child(
                         flag("browser-adaptive", browser.adaptive_fps, cx, |this, on, _, cx| {
                             this.change(cx, |source| {
                                 let SourceKind::Browser(b) = &mut source.kind else { return false };
@@ -1165,12 +1166,19 @@ impl SourceEditor {
                             })
                         })
                         .label(tr("Reducir FPS si no hay cambios", "Reduce FPS when idle")),
-                    )
+                    ))
                     .child(hint(
-                        tr(
-                            "Sólo se carga mientras la fuente se ve y sólo se captura si hay preview o emisión. Intro aplica los cambios.",
-                            "Only loaded while the source is visible, and only captured when there is a preview or stream. Enter applies changes.",
-                        ),
+                        if cfg!(windows) {
+                            tr(
+                                "Sólo se carga mientras la fuente se ve, y sólo entrega imagen cuando la página cambia. Intro aplica los cambios.",
+                                "Only loaded while the source is visible, and only delivers a picture when the page changes. Enter applies changes.",
+                            )
+                        } else {
+                            tr(
+                                "Sólo se carga mientras la fuente se ve y sólo se captura si hay preview o emisión. Intro aplica los cambios.",
+                                "Only loaded while the source is visible, and only captured when there is a preview or stream. Enter applies changes.",
+                            )
+                        },
                         app,
                     )),
                 app,

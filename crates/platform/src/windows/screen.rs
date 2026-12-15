@@ -176,8 +176,22 @@ impl ScreenCapture {
     /// `cursor` indica si se ve el puntero.
     pub fn start(target: Target, cursor: bool, fps: u32, sink: FrameSink) -> Result<Self, String> {
         super::capture::com_init();
-        let device = d3d::device().ok_or("sin Direct3D 11")?;
         let item = item_for(target).map_err(|e| format!("{target:?}: {e}"))?;
+        Self::start_item(item, cursor, fps, Format::Bgra, &format!("{target:?}"), sink)
+    }
+
+    /// Captura un elemento ya creado (una pantalla, una ventana o la capa de
+    /// una página web). `image`: formato de las imágenes que salen (`Pbgra`
+    /// si el contenido trae transparencia premultiplicada).
+    pub(super) fn start_item(
+        item: GraphicsCaptureItem,
+        cursor: bool,
+        fps: u32,
+        image: Format,
+        label: &str,
+        sink: FrameSink,
+    ) -> Result<Self, String> {
+        let device = d3d::device().ok_or("sin Direct3D 11")?;
         let size = item.Size().map_err(|e| e.to_string())?;
         let format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
         let pool =
@@ -231,7 +245,7 @@ impl ScreenCapture {
             let height = (content.Height.max(0) as u32).min(desc.Height);
             if width > 0 && height > 0 {
                 if state.buffers.as_ref().is_none_or(|b| b.size() != (width, height)) {
-                    state.buffers = Some(BufferPool::new(width, height, Format::Bgra));
+                    state.buffers = Some(BufferPool::new(width, height, image));
                 }
                 if let Some(image) = state.buffers.as_ref().and_then(BufferPool::get) {
                     image.copy_from(&texture);
@@ -244,7 +258,7 @@ impl ScreenCapture {
         }))
         .map_err(|e| e.to_string())?;
         session.StartCapture().map_err(|e| e.to_string())?;
-        log::info!("Captura abierta: {target:?} ({}×{})", size.Width, size.Height);
+        log::info!("Captura abierta: {label} ({}×{})", size.Width, size.Height);
         Ok(Self { session, pool, closed })
     }
 
