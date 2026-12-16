@@ -667,11 +667,15 @@ mod tests {
 
     #[test]
     fn parses_the_github_answer() {
-        let json = r#"{"tag_name":"v0.3.0","html_url":"https://github.com/midudev/butake-live/releases/tag/v0.3.0",
+        // El paquete de esta plataforma (zip en macOS, instalador en Windows).
+        let asset = asset_name(&v("0.3.0"));
+        let json = format!(
+            r#"{{"tag_name":"v0.3.0","html_url":"https://github.com/midudev/butake-live/releases/tag/v0.3.0",
             "draft":false,"prerelease":false,"body":null,"assets":[
-            {"name":"ButakeLive-0.3.0-macos-arm64.zip","browser_download_url":"https://x/z"},
-            {"name":"ButakeLive-0.3.0-macos-arm64.zip.sha256","browser_download_url":"https://x/s"}]}"#;
-        let release: GitHubRelease = serde_json::from_str(json).unwrap();
+            {{"name":"{asset}","browser_download_url":"https://x/z"}},
+            {{"name":"{asset}.sha256","browser_download_url":"https://x/s"}}]}}"#
+        );
+        let release: GitHubRelease = serde_json::from_str(&json).unwrap();
         assert_eq!(newer_release(release, &v("0.2.0")).unwrap().unwrap().notes, "");
     }
 

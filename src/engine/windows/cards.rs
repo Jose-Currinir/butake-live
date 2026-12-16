@@ -431,10 +431,18 @@ mod tests {
         card.size = (card.size.0 + 20.0, card.size.1 + 20.0);
         card.texts[0].1 = 10.0;
         card.texts[0].2 = 6.0;
-        let bitmap = rasterize_bitmap(&card).unwrap();
-        // Bajo el texto queda sombra (negro semitransparente) donde antes no había nada.
-        let alpha = |x: usize, y: usize| bitmap.data[(y * bitmap.width as usize + x) * 4 + 3];
-        assert!((0..bitmap.width as usize).any(|x| alpha(x, bitmap.height as usize - 4) > 0));
+        let shadowed = rasterize_bitmap(&card).unwrap();
+        card.shadow = 0.0;
+        let plain = rasterize_bitmap(&card).unwrap();
+        let width = plain.width as usize;
+        let row_has = |b: &Bitmap, y: usize| (0..width).any(|x| b.data[(y * width + x) * 4 + 3] > 0);
+        // Justo bajo la última fila con texto queda sombra (negro semitransparente)
+        // donde sin sombra no hay nada.
+        let last = (0..plain.height as usize).rev().find(|&y| row_has(&plain, y)).expect("texto");
+        assert!(last + 3 < plain.height as usize, "cabe la sombra");
+        assert!(!row_has(&plain, last + 3) && row_has(&shadowed, last + 3));
+        // El texto sigue encima, sin oscurecerse.
+        assert!(opaque_pixels(&shadowed) >= opaque_pixels(&plain));
     }
 
     #[test]

@@ -988,13 +988,18 @@ impl BrowserSource {
         if url.is_empty() {
             return None;
         }
+        // `~/` es la carpeta personal; en Windows sale `C:\Users\...`, que sigue
+        // como cualquier otra ruta con unidad.
+        let home;
+        let url = match url.strip_prefix("~/").or_else(|| url.strip_prefix("~\\")) {
+            Some(rest) => {
+                home = dirs::home_dir()?.join(rest).to_string_lossy().to_string();
+                home.as_str()
+            }
+            None => url,
+        };
         if url.starts_with('/') || url.starts_with('~') {
-            let path = if let Some(rest) = url.strip_prefix("~/") {
-                dirs::home_dir()?.join(rest).to_string_lossy().to_string()
-            } else {
-                url.to_string()
-            };
-            return Some(format!("file://{path}"));
+            return Some(format!("file://{url}"));
         }
         // Windows: `C:\overlay\index.html` o una carpeta de red (`\\equipo\...`).
         let bytes = url.as_bytes();
