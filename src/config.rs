@@ -124,6 +124,31 @@ impl Platform {
         }
     }
 
+    /// Da una clave nueva en cada directo: Instagram (Live Producer) y TikTok
+    /// (LIVE Producer). Facebook también, salvo con «clave persistente».
+    pub fn rotating_key(self) -> bool {
+        matches!(self, Platform::Instagram | Platform::TikTok)
+    }
+
+    /// Qué hay que saber al sacar la clave, si algo.
+    pub fn key_notice(self) -> Option<&'static str> {
+        match self {
+            Platform::Instagram => Some(tr(
+                "Instagram da una clave nueva en cada directo (solo cuentas profesionales): pégala antes de cada emisión y deja abierta la pestaña de Instagram.",
+                "Instagram gives a new key for every live (professional accounts only): paste it before each stream and keep the Instagram tab open.",
+            )),
+            Platform::TikTok => Some(tr(
+                "TikTok da una clave nueva en cada directo y solo a cuentas con acceso a LIVE por RTMP: pégala antes de cada emisión.",
+                "TikTok gives a new key for every live, and only to accounts with RTMP LIVE access: paste it before each stream.",
+            )),
+            Platform::Facebook => Some(tr(
+                "La clave caduca al terminar el directo. Para no tener que cambiarla, activa «Clave de transmisión persistente» en Live Producer.",
+                "The key expires when the live ends. To keep it, turn on “Persistent stream key” in Live Producer.",
+            )),
+            _ => None,
+        }
+    }
+
     /// Bitrate de vídeo máximo recomendado (kbps).
     pub fn max_bitrate_kbps(self) -> u32 {
         match self {
@@ -200,6 +225,25 @@ pub struct Destination {
     /// la publica ni avisa a los seguidores.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bandwidth_test: bool,
+    /// La clave ya se usó en una emisión. En las plataformas que dan una clave
+    /// nueva en cada directo (Instagram, TikTok) avisa de que hay que pegar la nueva.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_used: bool,
+}
+
+/// Separa una URL de emisión completa pegada en el campo de la clave
+/// (`rtmps://servidor/app/CLAVE`) en servidor y clave. `None` si no lo es.
+pub fn split_stream_url(text: &str) -> Option<(String, String)> {
+    let text = text.trim();
+    let rest = text.strip_prefix("rtmps://").or_else(|| text.strip_prefix("rtmp://"))?;
+    // Hace falta host, al menos un segmento de app y la clave detrás.
+    let (host, path) = rest.split_once('/')?;
+    let (app, key) = path.rsplit_once('/')?;
+    if host.is_empty() || app.is_empty() || key.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    let server = &text[..text.len() - key.len() - 1];
+    Some((server.to_string(), key.to_string()))
 }
 
 impl Destination {
@@ -215,7 +259,28 @@ impl Destination {
             enhanced: false,
             enhanced_vertical: false,
             bandwidth_test: false,
+            key_used: false,
         }
+    }
+
+    /// Pone una clave nueva. Si es la URL completa, separa servidor y clave.
+    pub fn set_key(&mut self, value: String) {
+        let (server, key) = match split_stream_url(&value) {
+            Some((server, key)) => (Some(server), key),
+            None => (None, value),
+        };
+        if let Some(server) = server {
+            self.server = server;
+        }
+        if self.key != key {
+            self.key_used = false;
+        }
+        self.key = key;
+    }
+
+    /// La clave es de un directo anterior en una plataforma que la cambia en cada uno.
+    pub fn stale_key(&self) -> bool {
+        self.key_used && self.platform.rotating_key() && !self.key.trim().is_empty()
     }
 
     /// Emisión de prueba de Twitch: no sale en directo.
@@ -1710,6 +1775,12 @@ pub struct Config {
     pub youtube: Option<YouTubeAccount>,
     /// Cliente OAuth de Google con el que se inicia sesión en YouTube.
     pub youtube_client: YouTubeClient,
+    /// Aplicación de Twitch (Client ID) con la que se inicia sesión en Twitch.
+    pub twitch_client: TwitchClient,
+    /// Cuenta de Kick conectada con «Conectar con Kick».
+    pub kick: Option<KickAccount>,
+    /// Aplicación de Kick (kick.com/settings/developer) con la que se inicia sesión.
+    pub kick_client: KickClient,
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
     /// la app esté en segundo plano (con el permiso de Accesibilidad).
     pub mouse_buttons: Vec<MouseBinding>,
@@ -1755,7 +1826,43 @@ pub enum MouseAction {
     ClearChatHighlight,
 }
 
-/// Cliente OAuth «App de escritorio» de Google Cloud, pegado en Ajustes → Emisión.
+/// Aplicación de kick.com/settings/developer. El secreto se guarda cifrado.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KickClient {
+    pub id: String,
+    pub secret: String,
+}
+
+/// Sesión de Kick (OAuth 2.1 con PKCE). Los tokens se guardan cifrados.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KickAccount {
+    pub user_id: u64,
+    pub name: String,
+    /// Nombre del canal en la URL (kick.com/<slug>).
+    #[serde(default)]
+    pub slug: String,
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+impl KickAccount {
+    /// Guarda los tokens renovados; `false` si no cambiaron.
+    pub fn store_tokens(&mut self, access: String, refresh: String) -> bool {
+        replace_tokens(&mut self.access_token, &mut self.refresh_token, access, refresh)
+    }
+}
+
+/// Aplicación «Pública» de dev.twitch.tv, pegada en Ajustes → Cuentas. El
+/// Client ID no es secreto.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TwitchClient {
+    pub id: String,
+}
+
+/// Cliente OAuth «App de escritorio» de Google Cloud, pegado en Ajustes → Cuentas.
+/// El secreto se guarda cifrado (ver `secrets`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct YouTubeClient {
@@ -1856,6 +1963,9 @@ impl Default for Config {
             twitch: None,
             youtube: None,
             youtube_client: YouTubeClient::default(),
+            twitch_client: TwitchClient::default(),
+            kick: None,
+            kick_client: KickClient::default(),
             mouse_buttons: Vec::new(),
             hide_notifications: true,
             check_updates: true,
@@ -1930,7 +2040,26 @@ impl Config {
                 Config::default()
             }
         };
+        let plain = crate::secrets::has_plain(&cfg);
+        let vault = crate::secrets::path_for(&path);
+        match crate::secrets::read(&vault) {
+            Ok(Some(secrets)) => secrets.restore(&mut cfg),
+            Ok(None) => crate::secrets::Secrets::default().restore(&mut cfg),
+            Err(e) => {
+                log::error!("No se pudieron descifrar los secretos de {}: {e}", vault.display());
+                crate::secrets::quarantine(&vault);
+                crate::secrets::Secrets::default().restore(&mut cfg);
+            }
+        }
         cfg.normalize();
+        // Un config.json de una versión anterior lleva los secretos en claro:
+        // se guardan ya cifrados y el JSON se reescribe sin ellos.
+        if plain {
+            match cfg.save() {
+                Ok(()) => log::info!("Secretos migrados a {} (cifrados)", vault.display()),
+                Err(e) => log::error!("No se pudieron cifrar los secretos: {e}"),
+            }
+        }
         cfg
     }
 
@@ -2079,7 +2208,10 @@ impl Config {
         // clon antiguo en segundo plano pisaría uno más reciente.
         static SAVING: std::sync::LazyLock<parking_lot::Mutex<std::collections::BTreeMap<PathBuf, u64>>> =
             std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::BTreeMap::new()));
-        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        // Los secretos van cifrados aparte: config.json no lleva ninguno.
+        let mut public = self.clone();
+        let secrets = crate::secrets::Secrets::take(&mut public);
+        let data = serde_json::to_vec_pretty(&public).map_err(std::io::Error::other)?;
         let path = Self::path();
         let mut latest = SAVING.lock();
         if latest.get(&path).is_some_and(|&done| seq < done) {
@@ -2088,6 +2220,9 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        // Primero los secretos: si falla, el config.json anterior sigue
+        // emparejado con el secrets.bin anterior.
+        crate::secrets::write(&crate::secrets::path_for(&path), &secrets)?;
         let tmp = path.with_extension("json.tmp");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -2502,6 +2637,46 @@ mod tests {
         json.as_object_mut().unwrap().remove("crop");
         let loaded: Source = serde_json::from_value(json).unwrap();
         assert!(loaded.crop.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stream_url_tests {
+    use super::*;
+
+    #[test]
+    fn splits_full_urls_into_server_and_key() {
+        assert_eq!(
+            split_stream_url(" rtmps://live-api-s.facebook.com:443/rtmp/FB-123-0-AbC "),
+            Some(("rtmps://live-api-s.facebook.com:443/rtmp".into(), "FB-123-0-AbC".into()))
+        );
+        assert_eq!(
+            split_stream_url("rtmp://push.example.com/live/stream?sign=1"),
+            Some(("rtmp://push.example.com/live".into(), "stream?sign=1".into()))
+        );
+        // Una clave suelta o un servidor sin clave no se tocan.
+        assert_eq!(split_stream_url("live_123"), None);
+        assert_eq!(split_stream_url("rtmps://live.twitch.tv/app"), None);
+        assert_eq!(split_stream_url("rtmps://host/app/"), None);
+    }
+
+    #[test]
+    fn new_key_clears_used_flag_and_rotating_keys_go_stale() {
+        let mut dest = Destination::new(Platform::Instagram);
+        dest.set_key("rtmps://live-upload.instagram.com:443/rtmp/17890?s_bl=1".into());
+        assert_eq!(dest.server, "rtmps://live-upload.instagram.com:443/rtmp");
+        assert_eq!(dest.key, "17890?s_bl=1");
+        assert!(!dest.stale_key());
+        dest.key_used = true;
+        assert!(dest.stale_key());
+        dest.set_key("17890?s_bl=1".into());
+        assert!(dest.stale_key(), "la misma clave sigue usada");
+        dest.set_key("otra".into());
+        assert!(!dest.stale_key());
+        let mut twitch = Destination::new(Platform::Twitch);
+        twitch.key = "k".into();
+        twitch.key_used = true;
+        assert!(!twitch.stale_key(), "Twitch mantiene la clave");
     }
 }
 

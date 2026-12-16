@@ -6,6 +6,7 @@ mod clipboard;
 mod dialogs;
 mod gpu;
 mod history;
+mod kick;
 mod main_view;
 mod measured;
 mod meters;

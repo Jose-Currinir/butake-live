@@ -24,6 +24,8 @@ El objetivo del fork es **llevarlo a Windows** sin perder lo que funciona en mac
 | Compila, pruebas y CI | ✅ | ✅ compila; el CI de Windows (pruebas, arranque, instalador) está listo pero aún no se ha ejecutado |
 | Interfaz, escenas y ajustes | ✅ | ✅ |
 | Cuentas de Twitch/YouTube y chat | ✅ | ✅ |
+| Cuenta de Kick (clave automática) | ⚠️ sin compilar ni probar en macOS | ✅ |
+| Secretos cifrados en disco | ⚠️ Llavero, sin compilar ni probar en macOS | ✅ (DPAPI) |
 | Micrófono, audio del sistema y vúmetros | ✅ | ✅ (WASAPI) |
 | Pantallas, ventanas y cámaras | ✅ | ✅ (Graphics.Capture y Media Foundation) |
 | Imágenes, textos, cuenta atrás, chat y alertas en pantalla | ✅ | ✅ (WIC, Direct2D y DirectWrite) |
@@ -58,15 +60,29 @@ cargo run --release
 
 Más detalles en [docs/WINDOWS.md](docs/WINDOWS.md).
 
-### Credenciales de Twitch y YouTube
+### Credenciales de Twitch, YouTube y Kick
 
-Iniciar sesión con Twitch o YouTube necesita apps OAuth propias. Ponlas en `.env.local` (git lo ignora):
+Iniciar sesión con Twitch, YouTube o Kick necesita apps OAuth propias. Lo más sencillo es pegarlas en la app, en **Ajustes → Cuentas y seguridad**. Ahí también se comprueba que funcionan (botón «Probar» para el cliente y «Verificar sesión» para la cuenta) y se dan de baja: «Quitar» cierra y revoca la sesión, y «Borrar todas las credenciales» no deja ningún secreto en el equipo.
+
+- **Twitch**: aplicación de [dev.twitch.tv/console](https://dev.twitch.tv/console/apps) de tipo «Público», con la URL de redirección `http://localhost`. Solo hace falta el Client ID.
+- **YouTube**: en Google Cloud, un ID de cliente OAuth de tipo «App de escritorio» con la YouTube Data API v3 activada. Hacen falta el Client ID y el secreto.
+- **Kick**: app en [kick.com/settings/developer](https://kick.com/settings/developer) con la URL de redirección `http://127.0.0.1:47913/callback` (exacta: Kick no admite otra). Hacen falta el Client ID y el secreto. Al conectar se obtiene sola la clave de emisión. El chat de Kick no está en el panel: Kick sólo lo entrega por webhooks, que necesitan un servidor público.
+
+Facebook, Instagram y TikTok no ofrecen un inicio de sesión que dé la clave a apps de terceros (Facebook sí, pero con revisión de Meta). En su destino, «Obtener clave» abre la página donde se saca, se puede pegar la URL completa (se separa sola en servidor y clave) y, como Instagram y TikTok dan una clave nueva en cada directo, la app avisa al emitir si la clave pegada ya se usó.
+
+También se pueden integrar al compilar, en `.env.local` (git lo ignora):
 
 ```sh
 BUTAKE_LIVE_TWITCH_CLIENT_ID=...
 BUTAKE_LIVE_YOUTUBE_CLIENT_ID=...
 BUTAKE_LIVE_YOUTUBE_CLIENT_SECRET=...
+BUTAKE_LIVE_KICK_CLIENT_ID=...
+BUTAKE_LIVE_KICK_CLIENT_SECRET=...
 ```
+
+### Secretos cifrados
+
+`config.json` no guarda ningún secreto. Las claves de emisión, los tokens OAuth y los secretos de los clientes de Google y Kick van aparte, en `secrets.bin`, cifrados y atados a tu usuario en ese equipo: con **DPAPI** en Windows y con **AES-256-GCM** en macOS, con la clave en el Llavero. Un `config.json` de una versión anterior, que los tenía en claro, se migra solo al abrir la app. Si `secrets.bin` no se puede descifrar (por ejemplo, copiado a otro equipo), se aparta como `secrets.bin.unreadable-*` y hay que volver a conectar las cuentas.
 
 Para las actualizaciones automáticas hay que fijar al compilar `BUTAKE_LIVE_REPO` (`owner/repo` de GitHub donde publicas las versiones); en macOS, además, `BUTAKE_LIVE_TEAM_ID` (equipo de Apple que las firma). Sin ellos la app no busca actualizaciones, así que nunca instala versiones de otro proyecto.
 

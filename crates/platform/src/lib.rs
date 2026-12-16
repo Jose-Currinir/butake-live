@@ -109,6 +109,9 @@ pub mod input;
 #[path = "windows/process.rs"]
 pub mod process;
 
+/// Cifrado de secretos en disco atado al usuario (DPAPI o Llavero).
+pub mod vault;
+
 /// Datos del equipo y del sistema (CPU, memoria, versión), en todos los sistemas.
 pub mod system;
 

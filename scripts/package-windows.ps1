@@ -13,8 +13,11 @@ Set-Location (Join-Path $PSScriptRoot '..')
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $version) { throw 'No se encontró la versión en Cargo.toml' }
 
-if (-not $env:BUTAKE_LIVE_TWITCH_CLIENT_ID -and -not (Select-String -Path .env.local -Pattern '^BUTAKE_LIVE_TWITCH_CLIENT_ID=.+' -Quiet -ErrorAction SilentlyContinue)) {
-    Write-Warning 'Falta BUTAKE_LIVE_TWITCH_CLIENT_ID: esta compilación no podrá iniciar sesión en Twitch'
+# Con $ErrorActionPreference = 'Stop', Select-String sobre un archivo que no
+# existe aborta aunque lleve -ErrorAction SilentlyContinue: se mira antes.
+$twitchInEnvFile = (Test-Path .env.local) -and (Select-String -Path .env.local -Pattern '^BUTAKE_LIVE_TWITCH_CLIENT_ID=.+' -Quiet)
+if (-not $env:BUTAKE_LIVE_TWITCH_CLIENT_ID -and -not $twitchInEnvFile) {
+    Write-Warning 'Sin BUTAKE_LIVE_TWITCH_CLIENT_ID integrado: el Client ID de Twitch se pega en Ajustes → Cuentas y seguridad'
 }
 
 $nasm = 'C:\Program Files\NASM'

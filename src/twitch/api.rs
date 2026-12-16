@@ -119,6 +119,27 @@ fn refresh_tokens(client_id: &str, refresh_token: &str) -> Result<Tokens> {
     }
 }
 
+/// Comprueba que Twitch acepta este Client ID para el flujo de código de
+/// dispositivo (aplicación de tipo «Público»). Pide un código que no se usa.
+pub fn check_client(client_id: &str) -> Result<()> {
+    let body = form(&[("client_id", client_id), ("scopes", "user:read:email")]);
+    let resp = http::request("POST", &format!("{AUTH}/device"), &[], Body::Form(body))?;
+    if resp.ok() {
+        return Ok(());
+    }
+    let message = resp.error_message();
+    if message.to_lowercase().contains("invalid client") {
+        bail!(
+            "{}",
+            tr(
+                "Twitch no reconoce este Client ID. Cópialo de dev.twitch.tv/console y comprueba que el tipo de cliente sea «Público».",
+                "Twitch doesn't recognize this Client ID. Copy it from dev.twitch.tv/console and check the client type is “Public”.",
+            )
+        );
+    }
+    bail!("{}", trf!("Twitch rechazó el Client ID ({}): {}", "Twitch rejected the Client ID ({}): {}", resp.status, message))
+}
+
 /// Revoca el token (al desconectar). Los errores se ignoran: la sesión se borra igual.
 pub fn revoke(client_id: &str, token: &str) {
     let body = form(&[("client_id", client_id), ("token", token)]);

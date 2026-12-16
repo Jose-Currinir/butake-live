@@ -1,8 +1,16 @@
-//! Tokens OAuth de una cuenta (Twitch o YouTube), compartidos entre los hilos
-//! de la API y del chat, con renovación de uno en uno.
+//! Tokens OAuth de una cuenta (Twitch, YouTube o Kick), compartidos entre los
+//! hilos de la API y del chat, con renovación de uno en uno; y la vuelta del
+//! navegador a un puerto local en los inicios de sesión con redirección
+//! (YouTube y Kick).
 
-use anyhow::Result;
+use crate::i18n::tr;
+use crate::twitch::http::query_params;
+use anyhow::{Result, bail};
 use parking_lot::Mutex;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 struct Session {
     access: String,
@@ -76,6 +84,118 @@ impl TokenStore {
         }
         Ok(())
     }
+}
+
+// ---------- Vuelta del navegador a 127.0.0.1 ----------
+
+/// Quién autoriza, para los textos de la página que ve el navegador.
+pub struct Provider {
+    /// El servicio que se conecta («YouTube», «Kick»).
+    pub service: &'static str,
+    /// Quién muestra la pantalla de permisos («Google», «Kick»).
+    pub identity: &'static str,
+}
+
+/// Espera en `listener` (no bloqueante) la vuelta del navegador con `state`, o
+/// `cancel`, durante 10 minutos como mucho. Devuelve el código de autorización.
+pub fn wait_code(listener: &TcpListener, state: &str, provider: &Provider, cancel: &AtomicBool) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(10 * 60);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("{}", tr("Cancelado", "Canceled"));
+        }
+        if Instant::now() > deadline {
+            bail!("{}", tr("No se completó el inicio de sesión a tiempo. Vuelve a intentarlo.", "Sign-in was not completed in time. Try again."));
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if let Some(code) = handle_redirect(stream, state, provider)? {
+                    return Ok(code);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+const PAGE: &str = "<!doctype html><meta charset=utf-8><title>Butake Live</title>\
+<body style=\"font:16px -apple-system,'Segoe UI',sans-serif;background:#0e0f13;color:#e6e8ee;display:grid;place-items:center;height:90vh\">\
+<div style=\"text-align:center\"><h2>{title}</h2><p style=\"color:#8b93a7\">{detail}</p></div>";
+
+/// Atiende una petición al puerto local. `Ok(Some(código))` si es la vuelta del proveedor.
+fn handle_redirect(mut stream: TcpStream, state: &str, provider: &Provider) -> Result<Option<String>> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let read_deadline = Instant::now() + Duration::from_secs(5);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
+        if Instant::now() >= read_deadline {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let request = String::from_utf8_lossy(&buf);
+    let request_line = request.lines().next().unwrap_or_default();
+    let respond = |stream: &mut TcpStream, status: &str, title: &str, detail: &str| {
+        let body = PAGE.replace("{title}", title).replace("{detail}", detail);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    };
+    let mut parts = request_line.split_whitespace();
+    if parts.next() != Some("GET") {
+        respond(&mut stream, "405 Method Not Allowed", "Butake Live", "");
+        return Ok(None);
+    }
+    let target = parts.next().unwrap_or("/");
+    let params = query_params(target);
+    let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let (code, error) = (param("code"), param("error"));
+    if code.is_none() && error.is_none() {
+        respond(&mut stream, "404 Not Found", "Butake Live", "");
+        return Ok(None);
+    }
+    if param("state").as_deref() != Some(state) {
+        // Una pestaña antigua o petición ajena al puerto local no debe abortar el login activo.
+        respond(
+            &mut stream,
+            "400 Bad Request",
+            tr("Petición no válida", "Invalid request"),
+            tr("Vuelve a Butake Live e inténtalo de nuevo.", "Go back to Butake Live and try again."),
+        );
+        return Ok(None);
+    }
+    let service = provider.service;
+    if let Some(error) = error {
+        respond(
+            &mut stream,
+            "200 OK",
+            &trf!("No se ha conectado {service}", "{service} was not connected"),
+            tr("Puedes cerrar esta pestaña.", "You can close this tab."),
+        );
+        let identity = provider.identity;
+        if error == "access_denied" {
+            bail!("{}", trf!("Has rechazado el acceso en {identity}.", "You denied access on {identity}."));
+        }
+        bail!("{}", trf!("{identity} devolvió un error: {error}", "{identity} returned an error: {error}"));
+    }
+    respond(
+        &mut stream,
+        "200 OK",
+        &trf!("{service} conectado", "{service} connected"),
+        tr("Ya puedes cerrar esta pestaña y volver a Butake Live.", "You can now close this tab and go back to Butake Live."),
+    );
+    Ok(code)
 }
 
 #[cfg(test)]

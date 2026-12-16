@@ -11,6 +11,7 @@ use super::settings;
 use super::chat::Chat;
 use super::live_panel::LivePanel;
 use super::meters::{self, Meters};
+use super::kick::Kick;
 use super::twitch::Twitch;
 use super::update::Updater;
 use super::youtube::YouTube;
@@ -176,6 +177,8 @@ pub struct MainView {
     pub twitch: Entity<Twitch>,
     /// Sesión de YouTube: inicio de sesión y chat.
     pub youtube: Entity<YouTube>,
+    /// Sesión de Kick: inicio de sesión y clave de emisión.
+    pub kick: Entity<Kick>,
     /// Versiones nuevas de la app: el botón «Actualizar» de la barra superior.
     pub updater: Entity<Updater>,
     /// Mensaje del chat que se muestra ahora en el directo.
@@ -276,6 +279,7 @@ impl MainView {
         let chat = cx.new(|cx| Chat::new(weak.clone(), engine.clone(), &config.ui, cx));
         let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone()));
         let youtube = cx.new(|_| YouTube::new(weak.clone(), chat.clone()));
+        let kick = cx.new(|_| Kick::new(weak.clone()));
         let updater = cx.new(|_| Updater::new(config.check_updates, weak));
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
@@ -307,6 +311,7 @@ impl MainView {
             chat,
             twitch,
             youtube,
+            kick,
             updater,
             chat_highlight: None,
             editing: Canvas::Main,
@@ -1412,7 +1417,8 @@ impl MainView {
             cx.notify();
             return;
         }
-        let problems = self.preflight();
+        let mut problems = self.preflight();
+        problems.extend(self.account_problems(cx));
         if problems.is_empty() {
             self.start_stream(window, cx);
             return;
@@ -1443,6 +1449,15 @@ impl MainView {
             );
         } else {
             self.youtube.read(cx).stream_started();
+            // Instagram y TikTok dan una clave nueva en cada directo: la usada se marca.
+            let mut marked = false;
+            for dest in self.config.destinations.iter_mut().filter(|d| d.enabled && d.platform.rotating_key()) {
+                marked |= !dest.key_used;
+                dest.key_used = true;
+            }
+            if marked {
+                self.settings_changed(cx);
+            }
         }
         self.stats = self.engine.stats();
         cx.notify();
@@ -1545,6 +1560,28 @@ impl MainView {
         let mic_live = self.engine.mixer().mic.is_live();
         let health = self.engine.frame_health(self.config.active_scene());
         preflight_problems(&self.config, mic_live, &health)
+    }
+
+    /// Cuentas caducadas de los destinos activos: la clave puede haber cambiado
+    /// (Kick) o el chat no funcionará (Twitch, YouTube).
+    fn account_problems(&self, cx: &App) -> Vec<String> {
+        let enabled = |platform| self.config.destinations.iter().any(|d| d.enabled && d.platform == platform);
+        let mut problems = Vec::new();
+        let expired = [
+            (Platform::Twitch, self.twitch.read(cx).expired && self.twitch.read(cx).user.is_some()),
+            (Platform::YouTube, self.youtube.read(cx).expired && self.youtube.read(cx).channel.is_some()),
+            (Platform::Kick, self.kick.read(cx).expired && self.kick.read(cx).user.is_some()),
+        ];
+        for (platform, expired) in expired {
+            if expired && enabled(platform) {
+                problems.push(trf!(
+                    "La sesión de {} ha caducado: vuelve a conectarla en Ajustes → Cuentas y seguridad.",
+                    "Your {} session has expired: reconnect it in Settings → Accounts & security.",
+                    platform.label()
+                ));
+            }
+        }
+        problems
     }
 
     pub fn toggle_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1654,13 +1691,14 @@ impl Shell {
             let m = main.read(cx);
             (m.chat.clone(), m.twitch.clone(), m.youtube.clone())
         };
-        let (twitch_account, youtube_account) = {
-            let config = &main.read(cx).config;
-            (config.twitch.clone(), config.youtube.clone())
+        let (twitch_account, youtube_account, kick_account, kick) = {
+            let m = main.read(cx);
+            (m.config.twitch.clone(), m.config.youtube.clone(), m.config.kick.clone(), m.kick.clone())
         };
         let handle = window.window_handle();
         twitch.update(cx, |t, cx| t.start(twitch_account, handle, cx));
         youtube.update(cx, |y, cx| y.start(youtube_account, handle, cx));
+        kick.update(cx, |k, cx| k.start(kick_account, handle, cx));
         let updater = main.read(cx).updater.clone();
         updater.update(cx, |u, cx| u.start(handle, cx));
         // Desde el menú, también con el foco en un diálogo.
@@ -3314,6 +3352,14 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
                 "{} no admite HEVC: elige H.264 en Ajustes → Salida.",
                 "{} doesn't support HEVC: choose H.264 in Settings → Output.",
                 dest.name
+            ));
+        }
+        if dest.stale_key() {
+            problems.push(trf!(
+                "{}: la clave es de un directo anterior. {} da una nueva en cada directo: pega la actual.",
+                "{}: the key is from a previous live. {} gives a new one for every live: paste the current one.",
+                dest.name,
+                dest.platform.label()
             ));
         }
         if dest.test_mode() {

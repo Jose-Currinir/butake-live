@@ -22,8 +22,8 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, WS_EX_TOOLWINDOW,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, IInspectable, Interface, PWSTR};
 
@@ -61,8 +61,9 @@ fn app_name(pid: u32) -> String {
     }
 }
 
-/// Ventanas que se pueden capturar: visibles, con título, que no son de
-/// herramientas ni están ocultas por el sistema (apps suspendidas, otros
+/// Ventanas que se pueden capturar: visibles, con título o principales de su
+/// app (sin dueño, como las que lista Alt+Tab: el cliente de League of Legends y
+/// otras apps CEF no tienen título), que no son de herramientas ni están ocultas por el sistema (apps suspendidas, otros
 /// escritorios) y de un tamaño mínimo. Sin las de esta app.
 pub fn windows() -> Vec<WindowEntry> {
     unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> BOOL {
@@ -70,7 +71,12 @@ pub fn windows() -> Vec<WindowEntry> {
         // resto son consultas de sólo lectura sobre una ventana válida.
         unsafe {
             let list = &mut *(data.0 as *mut Vec<WindowEntry>);
-            if !IsWindowVisible(window).as_bool() || GetWindowTextLengthW(window) == 0 {
+            if !IsWindowVisible(window).as_bool() {
+                return BOOL(1);
+            }
+            // Sin título sólo se admite una ventana principal: las que tienen
+            // dueño (diálogos, menús, ventanas auxiliares) no se ofrecen.
+            if GetWindowTextLengthW(window) == 0 && GetWindow(window, GW_OWNER).is_ok_and(|owner| !owner.is_invalid()) {
                 return BOOL(1);
             }
             if GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {

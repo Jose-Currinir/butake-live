@@ -1,7 +1,7 @@
 /// Ajustes que se incrustan al compilar (los leen `option_env!`). No van en el
 /// código: cada build usa los suyos, del entorno o de `.env.local` (ignorado por git).
-const BUILD_SETTINGS: [&str; 3] =
-    ["BUTAKE_LIVE_TWITCH_CLIENT_ID", "BUTAKE_LIVE_YOUTUBE_CLIENT_ID", "BUTAKE_LIVE_YOUTUBE_CLIENT_SECRET"];
+const BUILD_SETTINGS: [&str; 5] =
+    ["BUTAKE_LIVE_TWITCH_CLIENT_ID", "BUTAKE_LIVE_YOUTUBE_CLIENT_ID", "BUTAKE_LIVE_YOUTUBE_CLIENT_SECRET", "BUTAKE_LIVE_KICK_CLIENT_ID", "BUTAKE_LIVE_KICK_CLIENT_SECRET"];
 
 fn main() {
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());

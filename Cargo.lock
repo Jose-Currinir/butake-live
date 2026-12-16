@@ -833,6 +833,8 @@ dependencies = [
  "objc2-video-toolbox",
  "objc2-vision",
  "objc2-web-kit",
+ "ring",
+ "security-framework",
  "webview2-com",
  "windows 0.62.2",
  "windows-numerics 0.3.1",

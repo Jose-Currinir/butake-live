@@ -20,6 +20,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+mod accounts_tab;
+use accounts_tab::{Check, CheckState};
+
 struct DestInputs {
     id: u64,
     name: Entity<InputState>,
@@ -38,6 +41,14 @@ pub struct SettingsView {
     record_dir: Entity<InputState>,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
+    /// Client ID de Twitch (Ajustes → Cuentas).
+    twitch_client: Entity<InputState>,
+    /// Cliente OAuth de Kick: Client ID y secreto (Ajustes → Cuentas).
+    kick_client: [Entity<InputState>; 2],
+    /// Última comprobación de cada credencial (Ajustes → Cuentas).
+    checks: std::collections::HashMap<Check, CheckState>,
+    /// «Borrar todas las credenciales» espera la segunda pulsación.
+    confirm_wipe: bool,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
     _subs: Vec<Subscription>,
@@ -64,9 +75,10 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     let config = m.config.clone();
     let twitch = m.twitch.clone();
     let youtube = m.youtube.clone();
+    let kick = m.kick.clone();
     let live = m.live_signal.clone();
     let view = cx.new(|cx| {
-        let mut view = SettingsView::new(main, twitch, youtube, live, &config, window, cx);
+        let mut view = SettingsView::new(main, twitch, youtube, kick, live, &config, window, cx);
         view.tab = tab.min(SECTIONS - 1);
         view.expanded = expanded;
         view
@@ -86,7 +98,7 @@ fn open_with(m: &mut MainView, tab: usize, expanded: Option<u64>, window: &mut W
     });
 }
 
-const SECTIONS: usize = 6;
+const SECTIONS: usize = 7;
 const DIALOG_WIDTH: f32 = 880.;
 const DIALOG_HEIGHT: f32 = 640.;
 const NAV_WIDTH: f32 = 208.;
@@ -101,6 +113,7 @@ fn tabs() -> [&'static str; SECTIONS] {
         tr("Audio", "Audio"),
         tr("Grabación", "Recording"),
         tr("General", "General"),
+        tr("Cuentas y seguridad", "Accounts & security"),
     ]
 }
 
@@ -113,6 +126,10 @@ fn section_lead(ix: usize) -> &'static str {
         3 if cfg!(windows) => tr("Micrófono y sonido del equipo.", "Microphone and computer sound."),
         3 => tr("Micrófono y sonido del Mac.", "Microphone and Mac sound."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
+        6 => tr(
+            "Credenciales de Twitch, YouTube y Kick: configúralas, comprueba que funcionan o dalas de baja.",
+            "Twitch, YouTube and Kick credentials: set them up, check they work or remove them.",
+        ),
         _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
     }
 }
@@ -124,6 +141,7 @@ fn section_icon(ix: usize) -> Icon {
         2 => AppIcon::Monitor.icon(),
         3 => AppIcon::Volume.icon(),
         4 => AppIcon::Record.icon(),
+        6 => lucide("key-round"),
         _ => lucide("settings"),
     }
 }
@@ -200,6 +218,7 @@ impl SettingsView {
         main: Entity<MainView>,
         twitch: Entity<super::twitch::Twitch>,
         youtube: Entity<super::youtube::YouTube>,
+        kick: Entity<super::kick::Kick>,
         live: Entity<super::main_view::Ticker>,
         config: &crate::config::Config,
         window: &mut Window,
@@ -214,6 +233,7 @@ impl SettingsView {
             }),
             cx.observe(&twitch, |_, _, cx| cx.notify()),
             cx.observe(&youtube, |_, _, cx| cx.notify()),
+            cx.observe(&kick, |_, _, cx| cx.notify()),
             // Estado de Enhanced Broadcasting durante el directo.
             cx.observe(&live, |_, _, cx| cx.notify()),
             // Al cerrar Ajustes deja de esperar el botón del ratón que se iba a asignar.
@@ -272,6 +292,7 @@ impl SettingsView {
             subs.push(cx.subscribe(&state, move |this: &mut Self, state, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let value = state.read(cx).value().trim().to_string();
+                    this.checks.remove(&Check::YouTubeClient);
                     this.main.update(cx, |m, cx| {
                         set(&mut m.config.youtube_client, value);
                         m.settings_changed(cx);
@@ -280,6 +301,8 @@ impl SettingsView {
             }));
             state
         });
+        let twitch_client = Self::twitch_client_input(&config.twitch_client, &mut subs, window, cx);
+        let kick_client = Self::kick_client_inputs(&config.kick_client, &mut subs, window, cx);
         let mut this = Self {
             main,
             tab: 0,
@@ -289,6 +312,10 @@ impl SettingsView {
             vertical_bitrate,
             record_dir,
             youtube_client,
+            twitch_client,
+            kick_client,
+            checks: std::collections::HashMap::new(),
+            confirm_wipe: false,
             english: crate::i18n::is_english(),
             _subs: subs,
         };
@@ -329,7 +356,8 @@ impl SettingsView {
         let [name_placeholder, server_placeholder, key_placeholder] = dest_placeholders();
         let name = field(&dest.name, name_placeholder, false, |d, v| d.name = if v.is_empty() { d.platform.label().into() } else { v }, cx);
         let server = field(&dest.server, server_placeholder, false, |d, v| d.server = v, cx);
-        let key = field(&dest.key, key_placeholder, true, |d, v| d.key = v, cx);
+        // Admite la URL completa (servidor/app/clave): la separa sola.
+        let key = field(&dest.key, key_placeholder, true, |d, v| d.set_key(v), cx);
         self.dests.push(DestInputs { id, name, server, key });
     }
 
@@ -886,19 +914,23 @@ impl SettingsView {
         let primary = m.config.primary_destination(dest.platform).map(|d| d.id) == Some(id);
         let linked = primary && dest.platform == Platform::Twitch;
         let linked_youtube = primary && dest.platform == Platform::YouTube;
+        let linked_kick = primary && dest.platform == Platform::Kick;
         // Señal extra de una plataforma (p. ej. YouTube vertical): con nombre propio y se puede borrar.
         let extra = !custom && !primary;
         let named = custom || extra;
         let twitch_options = dest.platform == Platform::Twitch && !extra;
         // En YouTube la clave elige el directo programado: se puede cambiar siempre.
-        let key_from_account = linked && m.config.twitch.is_some();
+        let key_from_account = (linked && m.config.twitch.is_some()) || (linked_kick && m.config.kick.is_some());
         let vertical_on = m.config.vertical.enabled;
         let twitch = m.twitch.clone();
         let youtube = m.youtube.clone();
+        let kick = m.kick.clone();
         let account = if linked {
             twitch.read(cx).user.as_ref().map(|u| u.display_name.clone())
         } else if linked_youtube {
             youtube.read(cx).channel.as_ref().map(|c| c.title.clone())
+        } else if linked_kick {
+            kick.read(cx).user.as_ref().map(|u| u.name.clone())
         } else {
             None
         };
@@ -971,9 +1003,12 @@ impl SettingsView {
                     ))
                 })
                 .when(linked_youtube, |el| el.child(super::youtube::settings_block(&youtube, &main, cx)))
+                .when(linked_kick, |el| el.child(super::kick::settings_block(&kick, cx)))
                 .when(named, |el| el.child(labeled(tr("Nombre", "Name"), Input::new(&inputs.name).small(), cx)))
                 .child(labeled(tr("Servidor", "Server"), Input::new(&inputs.server).small(), cx))
                 .when(!key_from_account, |el| {
+                    let page = dest.platform.live_page();
+                    let stale = dest.stale_key();
                     el.child(labeled(tr("Clave de emisión", "Stream key"), Input::new(&inputs.key).small().mask_toggle(), cx))
                         .child(
                             h_flex()
@@ -981,8 +1016,31 @@ impl SettingsView {
                                 .text_xs()
                                 .text_color(muted)
                                 .child(lucide("info").size(px(12.)).flex_none().text_color(muted))
-                                .child(dest.platform.hint()),
+                                .child(div().flex_1().min_w_0().child(dest.platform.hint()))
+                                .when_some(page, |el, page| {
+                                    el.child(
+                                        Button::new(("settings-dest-key-page", ix))
+                                            .outline()
+                                            .xsmall()
+                                            .icon(lucide("external-link"))
+                                            .label(tr("Obtener clave", "Get key"))
+                                            .tooltip(tr(
+                                                "Abre la página donde la plataforma da la clave. Puedes pegar la URL completa: se separa sola.",
+                                                "Opens the page where the platform gives the key. You can paste the full URL: it splits itself.",
+                                            ))
+                                            .on_click(move |_, _, cx| cx.open_url(page)),
+                                    )
+                                }),
                         )
+                        .when_some(dest.platform.key_notice(), |el, notice| {
+                            el.child(div().text_xs().text_color(if stale { palette::warn() } else { muted }).child(notice))
+                        })
+                        .when(stale, |el| {
+                            el.child(div().text_xs().font_medium().text_color(palette::warn()).child(tr(
+                                "Esta clave ya se usó en un directo: pega la nueva antes de emitir.",
+                                "This key was already used in a live: paste the new one before streaming.",
+                            )))
+                        })
                 })
                 .when(vertical_on, |el| {
                     let weak = main.downgrade();
@@ -1699,6 +1757,7 @@ impl Render for SettingsView {
             2 => self.video_tab(cx),
             3 => self.audio_tab(cx),
             4 => self.record_tab(cx),
+            6 => self.accounts_tab(cx),
             _ => self.mouse_tab(cx),
         };
         let theme = cx.theme();

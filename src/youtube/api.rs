@@ -3,15 +3,14 @@
 
 use super::pkce::{Pkce, random_state};
 use crate::i18n::tr;
-use crate::twitch::http::{self, Body, Response, encode, form, query_params};
+use crate::twitch::http::{self, Body, Response, encode, form};
 use crate::oauth::TokenStore;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::Value;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::net::TcpListener;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 const AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
@@ -176,102 +175,62 @@ impl Authorization {
     }
 
     fn wait_code(&self, cancel: &AtomicBool) -> Result<String> {
-        let deadline = Instant::now() + Duration::from_secs(10 * 60);
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("{}", tr("Cancelado", "Canceled"));
-            }
-            if Instant::now() > deadline {
-                bail!("{}", tr("No se completó el inicio de sesión a tiempo. Vuelve a intentarlo.", "Sign-in was not completed in time. Try again."));
-            }
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    if let Some(code) = handle_redirect(stream, &self.state)? {
-                        return Ok(code);
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
-                Err(e) => return Err(e.into()),
-            }
-        }
+        crate::oauth::wait_code(&self.listener, &self.state, &GOOGLE, cancel)
     }
 }
 
-const PAGE: &str = "<!doctype html><meta charset=utf-8><title>Butake Live</title>\
-<body style=\"font:16px -apple-system,sans-serif;background:#0e0f13;color:#e6e8ee;display:grid;place-items:center;height:90vh\">\
-<div style=\"text-align:center\"><h2>{title}</h2><p style=\"color:#8b93a7\">{detail}</p></div>";
+/// Textos de la página que ve el navegador al volver de Google.
+const GOOGLE: crate::oauth::Provider = crate::oauth::Provider { service: "YouTube", identity: "Google" };
 
-/// Atiende una petición al puerto local. `Ok(Some(código))` si es la vuelta de Google.
-fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let read_deadline = Instant::now() + Duration::from_secs(5);
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 2048];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
-        if Instant::now() >= read_deadline {
-            break;
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    let request = String::from_utf8_lossy(&buf);
-    let request_line = request.lines().next().unwrap_or_default();
-    let respond = |stream: &mut TcpStream, status: &str, title: &str, detail: &str| {
-        let body = PAGE.replace("{title}", title).replace("{detail}", detail);
-        let _ = write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-    };
-    let mut parts = request_line.split_whitespace();
-    if parts.next() != Some("GET") {
-        respond(&mut stream, "405 Method Not Allowed", "Butake Live", "");
-        return Ok(None);
-    }
-    let target = parts.next().unwrap_or("/");
-    let params = query_params(target);
-    let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
-    let (code, error) = (param("code"), param("error"));
-    if code.is_none() && error.is_none() {
-        respond(&mut stream, "404 Not Found", "Butake Live", "");
-        return Ok(None);
-    }
-    if param("state").as_deref() != Some(state) {
-        // Una pestaña antigua o petición ajena al puerto local no debe abortar el login activo.
-        respond(
-            &mut stream,
-            "400 Bad Request",
-            tr("Petición no válida", "Invalid request"),
-            tr("Vuelve a Butake Live e inténtalo de nuevo.", "Go back to Butake Live and try again."),
-        );
-        return Ok(None);
-    }
-    if let Some(error) = error {
-        respond(
-            &mut stream,
-            "200 OK",
-            tr("No se ha conectado YouTube", "YouTube was not connected"),
-            tr("Puedes cerrar esta pestaña.", "You can close this tab."),
-        );
-        if error == "access_denied" {
-            bail!("{}", tr("Has rechazado el acceso en Google.", "You denied access on Google."));
-        }
-        bail!("{}", trf!("Google devolvió un error: {error}", "Google returned an error: {error}"));
-    }
-    respond(
-        &mut stream,
-        "200 OK",
-        tr("YouTube conectado", "YouTube connected"),
-        tr("Ya puedes cerrar esta pestaña y volver a Butake Live.", "You can now close this tab and go back to Butake Live."),
+/// Comprueba con Google que el cliente OAuth (ID y, si lo lleva, secreto)
+/// existe y es válido. Canjea un código inventado: si Google sólo se queja del
+/// código (`invalid_grant`), el cliente está bien.
+pub fn check_client(client_id: &str, client_secret: Option<&str>) -> Result<()> {
+    let verifier = "butake-live-client-check-0000000000000000000000";
+    let fields = with_secret(
+        vec![
+            ("client_id", client_id),
+            ("code", "butake-live-client-check"),
+            ("code_verifier", verifier),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", "http://127.0.0.1"),
+        ],
+        client_secret,
     );
-    Ok(code)
+    let resp = http::request("POST", TOKEN, &[], Body::Form(form(&fields)))?;
+    #[derive(Deserialize)]
+    struct OAuthError {
+        error: String,
+        #[serde(default)]
+        error_description: String,
+    }
+    let Ok(e) = serde_json::from_slice::<OAuthError>(&resp.body) else {
+        bail!("{}", trf!("Respuesta inesperada de Google ({})", "Unexpected response from Google ({})", resp.status));
+    };
+    let description = e.error_description.to_lowercase();
+    match e.error.as_str() {
+        "invalid_grant" => Ok(()),
+        "invalid_client" if description.contains("not found") => bail!(
+            "{}",
+            tr("Google no encuentra este Client ID.", "Google can't find this Client ID.")
+        ),
+        "invalid_client" => bail!(
+            "{}",
+            tr("Google rechazó el secreto del cliente.", "Google rejected the client secret.")
+        ),
+        "invalid_request" if description.contains("client_secret") => bail!(
+            "{}",
+            tr("Este cliente necesita su secreto: pégalo junto al Client ID.", "This client needs its secret: paste it next to the Client ID.")
+        ),
+        "unauthorized_client" => bail!(
+            "{}",
+            tr(
+                "El cliente no admite este inicio de sesión: créalo de tipo «App de escritorio».",
+                "The client doesn't allow this sign-in: create it as a “Desktop app”.",
+            )
+        ),
+        other => bail!("{}", trf!("Google rechazó el cliente: {} {}", "Google rejected the client: {} {}", other, e.error_description)),
+    }
 }
 
 pub fn revoke(token: &str) {
@@ -504,6 +463,8 @@ fn pick_ingest(data: &Value) -> Option<Ingest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
 
     #[test]
     fn loopback_redirect_returns_code() {

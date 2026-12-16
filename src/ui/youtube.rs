@@ -71,6 +71,11 @@ impl YouTube {
         matches!(self.status, Status::Live { .. }) && !self.expired
     }
 
+    /// Cliente de la API de la sesión abierta (para comprobarla desde Ajustes).
+    pub fn api_client(&self) -> Option<Arc<api::Client>> {
+        self.client.clone()
+    }
+
     fn credentials(&self, cx: &App) -> Option<youtube::Credentials> {
         youtube::credentials(&self.main.upgrade()?.read(cx).config.youtube_client)
     }

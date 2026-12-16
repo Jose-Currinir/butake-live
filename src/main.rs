@@ -13,11 +13,13 @@
 
 #[macro_use]
 mod i18n;
+mod kick;
 mod config;
 mod engine;
 mod logging;
 mod oauth;
 mod obs_import;
+mod secrets;
 mod selftest;
 mod twitch;
 mod update;

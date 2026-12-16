@@ -6,12 +6,14 @@ pub mod chat;
 pub mod commands;
 pub mod http;
 
+use crate::config::TwitchClient;
+
 /// Client ID de la aplicación registrada en <https://dev.twitch.tv/console/apps>
 /// (tipo de cliente «Público», categoría «Broadcasting Suite»). No es secreto,
 /// pero no va en el código: así una copia compilada por otros no se presenta en
 /// Twitch como esta app. Se fija al compilar (`BUTAKE_LIVE_TWITCH_CLIENT_ID` en el
 /// entorno o en `.env.local`, ver `build.rs`) o al ejecutar con esa variable.
-pub fn client_id() -> Option<String> {
+pub fn built_in() -> Option<String> {
     // Los tests nunca hablan con Twitch.
     if cfg!(test) {
         return None;
@@ -21,4 +23,9 @@ pub fn client_id() -> Option<String> {
         .or_else(|| option_env!("BUTAKE_LIVE_TWITCH_CLIENT_ID").map(str::to_string))
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty())
+}
+
+/// El Client ID integrado o, si no hay, el pegado en Ajustes → Cuentas.
+pub fn client_id(saved: &TwitchClient) -> Option<String> {
+    built_in().or_else(|| Some(saved.id.trim().to_string()).filter(|id| !id.is_empty()))
 }
