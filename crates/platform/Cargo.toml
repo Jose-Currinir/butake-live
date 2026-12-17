@@ -46,6 +46,7 @@ windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Numerics",
     "Graphics_Capture",
+    "Security_Authorization_AppCapabilityAccess",
     "System",
     "UI",
     "UI_Composition",

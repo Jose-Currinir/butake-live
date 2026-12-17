@@ -6,9 +6,8 @@
 #![forbid(unsafe_code)]
 // En Windows, sin consola en las versiones de release (sí en debug, para ver el registro).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-// En Windows aún no se usan Twitch Enhanced Broadcasting, el recorte de fondo,
-// los vídeos ni las transiciones: compilan, pero nadie los llama. Quitar
-// cuando lleguen (ver docs/WINDOWS.md).
+// En Windows aún no se usan el recorte de fondo ni algunos módulos sólo de
+// macOS: compilan, pero nadie los llama (ver docs/WINDOWS.md).
 #![cfg_attr(windows, allow(dead_code))]
 
 #[macro_use]
@@ -57,6 +56,9 @@ fn main() {
         std::process::exit(code);
     }
     if flag(&args, "--import-obs") {
+        // Windows: la app no tiene consola; el resultado va a la de quien la lanzó.
+        #[cfg(windows)]
+        platform::process::attach_parent_console();
         std::process::exit(obs_import::cli(&args));
     }
     // Windows: la app no tiene consola; la prueba escribe en la de quien la lanzó.
@@ -80,8 +82,24 @@ fn main() {
         objc2_core_foundation::CFRunLoop::run();
         return;
     }
+    // Windows: una sola copia abierta (cámara, puertos de inicio de sesión y
+    // config.json son de una). La segunda trae la primera al frente y se cierra.
+    #[cfg(windows)]
+    let _instance = match platform::process::single_instance(INSTANCE_MUTEX) {
+        Some(lock) => lock,
+        None => {
+            log::info!("Butake Live ya está abierta: se trae al frente");
+            platform::process::focus_window(ui::WINDOW_TITLE);
+            logging::flush();
+            return;
+        }
+    };
     ui::run();
 }
+
+/// Nombre del candado de instancia única (también `AppMutex` del instalador).
+#[cfg(windows)]
+pub const INSTANCE_MUTEX: &str = "ButakeLive.Instance";
 
 /// ¿Está la opción `name` entre los argumentos?
 fn flag(args: &[String], name: &str) -> bool {

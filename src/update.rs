@@ -177,10 +177,15 @@ fn newer_release(release: GitHubRelease, current: &Version) -> Result<Option<Rel
     }
     let zip_name = asset_name(&version);
     let asset = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
-    let missing = || anyhow!(trf!("La versión {version} no trae {zip_name}", "Version {version} has no {zip_name}"));
+    // Sin el paquete de esta plataforma (aún se está subiendo, o la versión no
+    // es para ella) no hay nada que instalar: no se ofrece, sin error.
+    let (Some(zip_url), Some(sha256_url)) = (asset(&zip_name), asset(&format!("{zip_name}.sha256"))) else {
+        log::info!("La versión {version} aún no trae {zip_name}: no se ofrece");
+        return Ok(None);
+    };
     Ok(Some(Release {
-        zip_url: asset(&zip_name).ok_or_else(missing)?,
-        sha256_url: asset(&format!("{zip_name}.sha256")).ok_or_else(missing)?,
+        zip_url,
+        sha256_url,
         notes: release.body.unwrap_or_default().trim().to_string(),
         page: release.html_url,
         version,
@@ -659,7 +664,7 @@ mod tests {
         assert_eq!(release.notes, "## New\n\n- something");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.4.0")).unwrap().is_none(), "la misma");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.5.0")).unwrap().is_none(), "una anterior");
-        assert!(newer_release(github("v0.4.0", &zip[..1]), &v("0.3.0")).is_err(), "sin su SHA-256");
+        assert!(newer_release(github("v0.4.0", &zip[..1]), &v("0.3.0")).unwrap().is_none(), "sin su SHA-256 no se ofrece");
         let mut pre = github("v0.4.0", &zip);
         pre.prerelease = true;
         assert!(newer_release(pre, &v("0.3.0")).unwrap().is_none(), "las betas no se ofrecen");

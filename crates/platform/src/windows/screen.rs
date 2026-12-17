@@ -205,7 +205,9 @@ impl ScreenCapture {
         let session = pool.CreateCaptureSession(&item).map_err(|e| e.to_string())?;
         // Las dos existen desde versiones concretas de Windows 10/11: si no, se sigue.
         let _ = session.SetIsCursorCaptureEnabled(cursor);
-        let _ = session.SetIsBorderRequired(false);
+        if borderless_allowed() {
+            let _ = session.SetIsBorderRequired(false);
+        }
 
         let closed = Arc::new(AtomicBool::new(false));
         let on_closed = closed.clone();
@@ -294,4 +296,26 @@ fn item_for(target: Target) -> windows::core::Result<GraphicsCaptureItem> {
             Target::Window(id) => interop.CreateForWindow(hwnd(id)),
         }
     }
+}
+
+/// Windows 11 sólo quita el borde amarillo de la captura si antes se pidió
+/// permiso (a una app sin paquete se le concede sin preguntar). Se pide una
+/// vez; en Windows 10 la llamada no existe y se intenta quitar igual.
+fn borderless_allowed() -> bool {
+    use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind};
+    use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        match GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless).and_then(|op| op.join()) {
+            Ok(status) => {
+                let allowed = status == AppCapabilityAccessStatus::Allowed;
+                if !allowed {
+                    log::info!("Windows no permite capturar sin borde ({status:?})");
+                }
+                allowed
+            }
+            // Windows 10: sin esa API; `SetIsBorderRequired` decide.
+            Err(_) => true,
+        }
+    })
 }

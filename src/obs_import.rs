@@ -1157,8 +1157,12 @@ fn app_running() -> bool {
 #[cfg(windows)]
 fn app_running() -> bool {
     let own = std::process::id().to_string();
+    use std::os::windows::process::CommandExt;
+    /// Sin ventana de consola que parpadee.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::process::Command::new("tasklist")
         .args(["/FI", "IMAGENAME eq butake-live.exe", "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map(|out| {
             String::from_utf8_lossy(&out.stdout)

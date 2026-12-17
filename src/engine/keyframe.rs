@@ -36,6 +36,9 @@ const RECOVERY_MAX_WAIT_SEC: u64 = 3;
 /// Sin GOP previo.
 const NO_GOP: u64 = u64::MAX;
 
+/// Cuántas decisiones recuerda el reloj (unos ticks de desfase entre calidades).
+const DECIDED_HISTORY: usize = 32;
+
 /// Cuándo va cada keyframe. Las calidades de Twitch Enhanced comparten uno: el
 /// primer codificador que pasa por un tick decide por todos. Si no, una
 /// petición que llega mientras se codifica un tick (desde el hilo de un
@@ -48,8 +51,10 @@ struct ClockState {
     /// GOP (tick / ticks por GOP) del último keyframe programado.
     last_gop: u64,
     last_key_tick: u64,
-    /// Último tick decidido y si llevaba keyframe.
-    decided: Option<(u64, bool)>,
+    /// Últimos ticks decididos y si llevaban keyframe: cada calidad puede
+    /// presentar el mismo tick un poco antes o después (y desordenado respecto
+    /// a otra), y todas deben recibir la misma respuesta.
+    decided: std::collections::VecDeque<(u64, bool)>,
 }
 
 impl KeyframeClock {
@@ -59,7 +64,7 @@ impl KeyframeClock {
             recovery: false,
             last_gop: NO_GOP,
             last_key_tick: NO_GOP,
-            decided: None,
+            decided: std::collections::VecDeque::with_capacity(DECIDED_HISTORY),
         })))
     }
 
@@ -75,10 +80,13 @@ impl KeyframeClock {
     /// para ya o cuando una recuperación esperaría demasiado al siguiente GOP.
     pub(super) fn decide(&self, tick: FrameTick, keyframe_sec: u32) -> bool {
         let mut state = self.0.lock();
-        if let Some((index, keyframe)) = state.decided
-            && index == tick.index
-        {
+        if let Some(&(_, keyframe)) = state.decided.iter().find(|(index, _)| *index == tick.index) {
             return keyframe;
+        }
+        // Un tick anterior al último decidido que nadie presentó a tiempo: ya no
+        // se decide (cambiaría el GOP de las calidades que van por delante).
+        if state.decided.back().is_some_and(|&(last, _)| tick.index < last) {
+            return false;
         }
         if !tick.index.is_multiple_of(tick.align.max(1)) {
             return false;
@@ -99,7 +107,43 @@ impl KeyframeClock {
             state.recovery = false;
             state.last_key_tick = tick.index;
         }
-        state.decided = Some((tick.index, keyframe));
+        if state.decided.len() == DECIDED_HISTORY {
+            state.decided.pop_front();
+        }
+        state.decided.push_back((tick.index, keyframe));
         keyframe
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Una calidad lee sus fotogramas uno o dos ticks más tarde que otra (en
+    /// Windows, cada una sale de su propio anillo de lectura): las dos ponen
+    /// los keyframes en los mismos ticks.
+    #[test]
+    fn lagging_tracks_get_the_same_keyframes() {
+        let clock = KeyframeClock::new();
+        let tick = |index| FrameTick { index, fps: 60, align: 2 };
+        let mut keys: [Vec<u64>; 2] = [vec![], vec![]];
+        for now in 4..600u64 {
+            if now == 300 {
+                clock.request(KeyframeNeed::Now);
+            }
+            // La adelantada: el tick de hace uno; la retrasada (a 30 fps): el de hace tres.
+            let ahead = now - 1;
+            if clock.decide(tick(ahead), 2) {
+                keys[0].push(ahead);
+            }
+            let behind = now - 3;
+            if behind.is_multiple_of(2) && behind > 0 && clock.decide(tick(behind), 2) {
+                keys[1].push(behind);
+            }
+        }
+        assert!(keys[0].contains(&120) && keys[0].contains(&240), "GOP de 2 s: {:?}", keys[0]);
+        // Las aceptadas por la adelantada que la retrasada llegó a presentar.
+        let reached: Vec<u64> = keys[0].iter().copied().filter(|&k| k <= 596 && k > 0).collect();
+        assert_eq!(keys[1], reached);
     }
 }

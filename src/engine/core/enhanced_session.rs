@@ -189,7 +189,7 @@ impl Engine {
     }
 
     fn install_enhanced(&self, dest: &Destination, config: &Config, plan: Result<Plan>, generation: u64) {
-        let _install = self.inner.enhanced.installing.lock();
+        let install = self.inner.enhanced.installing.lock();
         // Se detuvo la emisión o se quitó el destino mientras tanto.
         if !self.inner.enhanced.take_pending(dest.id, generation) {
             return;
@@ -204,6 +204,8 @@ impl Engine {
                 *self.inner.enhanced.state.lock() =
                     Some(EnhancedState::Active { summary: plan.summary(), warning: plan.warning });
                 if self.inner.enhanced.generation.load(Ordering::Acquire) != generation {
+                    // Sin el cerrojo: `remove_destination` vuelve a tomarlo.
+                    drop(install);
                     self.remove_destination(dest.id);
                 }
                 return;
@@ -243,6 +245,8 @@ impl Engine {
         }
         // Si la emisión se detuvo justo ahora, no se deja nada en marcha.
         if self.inner.enhanced.generation.load(Ordering::Acquire) != generation {
+            // Sin el cerrojo: `remove_destination` vuelve a tomarlo.
+            drop(install);
             self.remove_destination(dest.id);
         }
     }

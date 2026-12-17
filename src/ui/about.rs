@@ -14,7 +14,7 @@ use gpui_kit::*;
 /// Código fuente de este fork (GPL-3.0 §6): `BUTAKE_LIVE_REPO` al compilar.
 const REPO: &str = match option_env!("BUTAKE_LIVE_REPO") {
     Some(repo) => repo,
-    None => "midudev/midulive",
+    None => "Jose-Currinir/butake-live",
 };
 const UPSTREAM: &str = "https://github.com/midudev/midulive";
 
@@ -69,4 +69,20 @@ fn body(cx: &App) -> Div {
                     format!("https://github.com/{REPO}/blob/main/THIRD_PARTY_LICENSES.md"),
                 )),
         )
+        // Para adjuntar el registro a un informe de error (en Windows está en una carpeta oculta).
+        .when_some(crate::logging::path(), |el, log| {
+            let log = log.to_path_buf();
+            el.child(
+                Button::new("about-logs")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Folder)
+                    .label(if cfg!(windows) {
+                        tr("Mostrar el registro en el Explorador", "Show the log in Explorer")
+                    } else {
+                        tr("Mostrar el registro en el Finder", "Show the log in Finder")
+                    })
+                    .on_click(move |_, _, cx| cx.reveal_path(&log)),
+            )
+        })
 }

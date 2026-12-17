@@ -118,7 +118,8 @@ impl Secrets {
         *self == Self::default()
     }
 
-    /// Cuántos secretos hay guardados (para la interfaz).
+    /// Cuántos secretos hay (las pruebas lo comparan con [`count_in`]).
+    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.destination_keys.len()
             + usize::from(!self.youtube_client_secret.is_empty())
@@ -127,6 +128,7 @@ impl Secrets {
             + usize::from(!self.kick_client_secret.is_empty())
             + usize::from(self.kick.is_some())
     }
+
 }
 
 /// Cuántos secretos de `cfg` se guardarían cifrados (sin copiar la configuración).
@@ -186,7 +188,7 @@ pub fn write(path: &Path, secrets: &Secrets) -> std::io::Result<()> {
     file.write_all(&sealed)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, path)
+    crate::config::replace_file(&tmp, path)
 }
 
 /// Aparta un `secrets.bin` que no se pudo descifrar (otro usuario u otro equipo,

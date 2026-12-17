@@ -20,6 +20,10 @@ if (-not $env:BUTAKE_LIVE_TWITCH_CLIENT_ID -and -not $twitchInEnvFile) {
     Write-Warning 'Sin BUTAKE_LIVE_TWITCH_CLIENT_ID integrado: el Client ID de Twitch se pega en Ajustes → Cuentas y seguridad'
 }
 
+if (-not $env:BUTAKE_LIVE_REPO) {
+    Write-Warning 'Sin BUTAKE_LIVE_REPO (owner/repo): esta compilación no buscará actualizaciones'
+}
+
 $nasm = 'C:\Program Files\NASM'
 if (Test-Path $nasm) { $env:PATH = "$nasm;$env:PATH" }
 cargo build --release --locked

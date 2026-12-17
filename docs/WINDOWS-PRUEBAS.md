@@ -25,10 +25,12 @@ En PowerShell, en la carpeta de instalación (`%LOCALAPPDATA%\Programs\Butake Li
 
 ## 1. Instalar y abrir
 
-1. Ejecuta el instalador. SmartScreen avisará porque no va firmado: «Más información» → «Ejecutar de todas formas». **Esperado**: no pide permisos de administrador y está en español.
+1. Ejecuta el instalador. SmartScreen avisará porque no va firmado: «Más información» → «Ejecutar de todas formas». **Esperado**: no pide permisos de administrador, no pregunta el idioma (usa el de Windows), está en español y no obliga a aceptar la licencia.
 2. Abre Butake Live desde el menú Inicio. **Esperado**: ventana con el icono naranja, sin ventana de consola.
 3. Pulsa «Butake Live» arriba a la izquierda → Acerca de. **Esperado**: «Based on Midulive by midudev» con el enlace. En el mismo menú, «Buscar actualizaciones…» responde.
 4. Cierra y vuelve a abrir. **Esperado**: conserva el tamaño de la ventana y los ajustes.
+5. Con la app abierta, ábrela otra vez desde el menú Inicio. **Esperado**: no se abre una segunda; la que ya estaba pasa al frente (también si estaba minimizada). En la barra de tareas y en Alt+Tab se llama «Butake Live».
+6. Acerca de → «Mostrar el registro en el Explorador». **Esperado**: se abre el Explorador con `butake-live.log` seleccionado. Es el archivo que hay que adjuntar si algo falla.
 
 ## 2. Audio
 
@@ -116,13 +118,16 @@ En PowerShell, en la carpeta de instalación (`%LOCALAPPDATA%\Programs\Butake Li
 6b. Captura una pantalla 4K (o con texto pequeño) en un lienzo de 720p. **Esperado**: el texto se ve suave, sin escalones ni brillos al moverse. Si en el registro aparece «Sombreador con muestreo de área no disponible», apúntalo.
 6c. Si tu portátil tiene dos tarjetas gráficas: Ajustes → Vídeo → «Tarjeta gráfica», elige la dedicada y reabre la app. **Esperado**: el panel de GPU dice esa tarjeta en «Composición» y la codificación usa su codificador.
 6d. Activa el «Ahorro de batería» de Windows. **Esperado**: el panel de GPU lo avisa.
+6e. Con «Preview ahorrador» activado y el vídeo a 60 fps, emite o graba con una cámara en la escena. **Esperado**: el preview sigue moviéndose (a 30 fps), no se queda congelado.
+6f. Con la cámara en una escena, desconéctala por USB y vuelve a conectarla. **Esperado**: la imagen vuelve sola en unos segundos; en el registro no aparecen errores repetidos.
 7. Emite o graba 15 minutos sin tocar el equipo. **Esperado**: Windows no se suspende ni apaga la pantalla mientras tanto; al parar, vuelve a hacerlo con normalidad.
 8. Emite mientras juegas a algo exigente. **Esperado**: la emisión sigue fluida (si no, apunta los fotogramas retrasados).
 
 ## 9. Desinstalar
 
-1. Configuración → Aplicaciones → Butake Live → Desinstalar. **Esperado**: se borra sin errores.
+1. Configuración → Aplicaciones → Butake Live → Desinstalar. **Esperado**: se borra sin errores y pregunta si borrar también la configuración; responde «No». En `%LOCALAPPDATA%\ButakeLive` ya no quedan las carpetas `Logs`, `WebView2` ni `Update`.
 2. Vuelve a instalar. **Esperado**: conserva tu configuración y tus escenas.
+3. Desinstala otra vez respondiendo «Sí». **Esperado**: desaparece `%APPDATA%\ButakeLive` (configuración y claves).
 
 ## Qué no probar (aún no existe en Windows)
 

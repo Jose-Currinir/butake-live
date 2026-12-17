@@ -95,6 +95,26 @@ pub struct CameraCapture {
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// La fuente, para cerrarla desde fuera: `ReadSample` no tiene tiempo
+    /// límite y una cámara colgada no soltaría nunca el hilo ni el dispositivo.
+    source: Arc<std::sync::Mutex<Option<SharedSource>>>,
+}
+
+/// Fuente de Media Foundation compartida con el hilo de la cámara.
+struct SharedSource(IMFMediaSource);
+
+// SAFETY: las fuentes de Media Foundation son de libre hilo (MTA); desde
+// fuera sólo se llama a `Shutdown`, que está pensada para cortar lecturas en curso.
+unsafe impl Send for SharedSource {}
+
+/// Cierra la fuente: una lectura en curso vuelve con MF_E_SHUTDOWN.
+fn shutdown(source: &std::sync::Mutex<Option<SharedSource>>) {
+    if let Some(SharedSource(source)) = source.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        // SAFETY: fuente válida; cerrarla dos veces sólo devuelve un error.
+        unsafe {
+            let _ = source.Shutdown();
+        }
+    }
 }
 
 impl CameraCapture {
@@ -105,12 +125,15 @@ impl CameraCapture {
         let failed = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel();
         let (id, thread_stop, thread_failed) = (id.to_string(), stop.clone(), failed.clone());
+        let source: Arc<std::sync::Mutex<Option<SharedSource>>> = Arc::default();
+        let thread_source = source.clone();
         let thread = std::thread::Builder::new()
             .name("butake-live-camera".into())
             .spawn(move || {
                 super::capture::com_init();
                 let reader = match open(&id, want) {
                     Ok(opened) => {
+                        *thread_source.lock().unwrap_or_else(|e| e.into_inner()) = Some(SharedSource(opened.source.clone()));
                         let _ = ready_tx.send(Ok(()));
                         opened
                     }
@@ -119,24 +142,27 @@ impl CameraCapture {
                         return;
                     }
                 };
-                if let Err(e) = read_loop(&reader, &sink, &thread_stop) {
+                // Al cerrarla, la lectura en curso vuelve con error: no es un fallo.
+                if let Err(e) = read_loop(&reader, &sink, &thread_stop)
+                    && !thread_stop.load(Ordering::Relaxed)
+                {
                     log::warn!("La cámara dejó de entregar imágenes: {e}");
                     thread_failed.store(true, Ordering::Relaxed);
                 }
-                // SAFETY: la fuente es de este hilo y ya no se lee de ella.
-                unsafe {
-                    let _ = reader.source.Shutdown();
-                }
+                // Ya no se lee de ella (si no la cerró ya `Drop`).
+                shutdown(&thread_source);
+                drop(reader);
             })
             .map_err(|e| e.to_string())?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Self { stop, failed, thread: Some(thread) }),
+            Ok(Ok(())) => Ok(Self { stop, failed, thread: Some(thread), source }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
             }
             Err(_) => {
                 stop.store(true, Ordering::Relaxed);
+                shutdown(&source);
                 Err("la cámara no respondió".into())
             }
         }
@@ -151,6 +177,8 @@ impl CameraCapture {
 impl Drop for CameraCapture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Corta una lectura que no vuelve (cámara colgada o tomada por otra app).
+        shutdown(&self.source);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

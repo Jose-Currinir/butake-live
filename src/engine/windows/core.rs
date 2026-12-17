@@ -52,6 +52,18 @@ const PREVIEW_POKE: Duration = Duration::from_millis(700);
 #[path = "enhanced_session.rs"]
 mod enhanced_session;
 
+/// Bits de la marca de lectura para el pts en ms (unos 34 años).
+const TAG_PTS_BITS: u32 = 40;
+
+/// Marca de una lectura de NV12: pts (ms) y tick del lienzo de ese fotograma.
+fn pack_tag(pts_ms: u64, index: u64) -> u64 {
+    (index << TAG_PTS_BITS) | (pts_ms & ((1 << TAG_PTS_BITS) - 1))
+}
+
+fn unpack_tag(tag: u64) -> (u64, u64) {
+    (tag & ((1 << TAG_PTS_BITS) - 1), tag >> TAG_PTS_BITS)
+}
+
 fn lcm(a: u64, b: u64) -> u64 {
     fn gcd(a: u64, b: u64) -> u64 {
         if b == 0 { a } else { gcd(b, a % b) }
@@ -349,6 +361,13 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
         // Ciclos compuestos (para las lecturas sin espera) y ritmo: cada
         // fotograma cae en su tick de la rejilla de `fps`, sin acumular retraso.
         let mut cycle = 0u64;
+        // Lecturas del preview por lienzo, de uno en uno: el anillo de lectura
+        // se vacía si los ciclos no son seguidos, y con el modo ahorro el preview
+        // no se lee en todos los ticks (con el `cycle` global nunca llegaría a leerse).
+        let mut preview_cycle = [0u64; 2];
+        // Último intento fallido de crear el compositor de cada lienzo: si uno
+        // falla y el otro no, no se reintenta (ni se registra) en cada tick.
+        let mut compositor_failed: [Option<Instant>; 2] = [None, None];
         let mut next = Instant::now();
         let mut previous_tick: Option<(u32, u64)> = None;
         // Ciclos que el preview aún se lee tras el último cambio, para que el
@@ -478,8 +497,10 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                     (Canvas::Vertical, None) => continue,
                 };
                 let slot = &mut compositors[ix(canvas)];
-                if slot.is_none() {
+                let retry = compositor_failed[ix(canvas)].is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                if slot.is_none() && retry {
                     *slot = Compositor::new();
+                    compositor_failed[ix(canvas)] = slot.is_none().then(Instant::now);
                     *inner.renderer.lock() = match slot {
                         Some(_) => Renderer::Direct3D {
                             name: platform::d3d::device().map(|d| d.adapter.clone()).unwrap_or_default(),
@@ -542,17 +563,21 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                             None => {
                                 // Las de menos fps cuentan sus propios ciclos (de uno en uno).
                                 let cycle = if divisor > 1 { index / u64::from(divisor) } else { cycle };
-                                let pts = compositor.nv12(image, variant == 1, target.size, divisor, pts_ms, cycle, out);
+                                // La marca lleva el pts y el tick: lo que sale es de uno o
+                                // dos ciclos antes, y su keyframe se decide por su tick.
+                                let tag = pack_tag(pts_ms, index);
+                                let pts = compositor.nv12(image, variant == 1, target.size, divisor, tag, cycle, out);
                                 read.push((stream, pts));
                                 pts
                             }
                         };
-                        if let Some(pts) = pts {
+                        if let Some((pts, frame_index)) = pts.map(unpack_tag) {
                             // Un búfer que el codificador ya usó: sin reservar memoria nueva.
                             let mut frame = target.encoder.spare_buffer();
                             frame.clear();
                             frame.extend_from_slice(out);
                             let duration_ms = (1000 * u64::from(divisor) / u64::from(fps)).max(1);
+                            let tick = super::video_encoder::FrameTick { index: frame_index, ..tick };
                             target.encoder.encode_nv12_at(frame, pts, duration_ms, target.twitch.then_some(tick));
                         }
                     }
@@ -570,9 +595,10 @@ fn spawn_compositor(weak: std::sync::Weak<Inner>) {
                 } else if preview_settle[i] > 0 && preview_due {
                     preview_settle[i] -= 1;
                     seq += 1;
+                    preview_cycle[i] += 1;
                     let shown = alert.as_ref().map_or(&program, |(image, _)| image);
                     let last = preview_settle[i] == 0;
-                    if let Some(preview) = compositor.render_preview(shown, preview_sizes[i], seq, cycle, last) {
+                    if let Some(preview) = compositor.render_preview(shown, preview_sizes[i], seq, preview_cycle[i], last) {
                         inner.previews.lock()[i] = Some(Arc::new(preview));
                         published = true;
                     }
@@ -1238,13 +1264,28 @@ impl Engine {
         });
     }
 
-    fn install(&self, config: &Config, pipeline: Pipeline, slot: impl FnOnce(&mut Session) -> &mut Option<Pipeline>) -> Result<()> {
+    /// Pone `pipeline` en su sitio y devuelve `info` del que queda. Si otro hilo
+    /// abrió el mismo a la vez (el fallback de Twitch mientras se pulsa Grabar),
+    /// gana el que ya estaba: sustituirlo dejaría su emisor huérfano, enviando audio.
+    fn install<R>(
+        &self,
+        config: &Config,
+        pipeline: Pipeline,
+        slot: impl FnOnce(&mut Session) -> &mut Option<Pipeline>,
+        info: impl FnOnce(&Pipeline) -> R,
+    ) -> Result<R> {
         let mut guard = self.inner.session.lock();
         let session = self.ensure_session(&mut guard, config)?;
-        session.audio.add(&pipeline.hub);
-        *slot(session) = Some(pipeline);
+        let audio = session.audio.clone();
+        let slot = slot(session);
+        if let Some(existing) = slot.as_ref() {
+            log::info!("Ya había un codificador para ese lienzo: se usa ése");
+            return Ok(info(existing));
+        }
+        audio.add(&pipeline.hub);
+        let out = info(slot.insert(pipeline));
         self.publish_encoding(Some(session));
-        Ok(())
+        Ok(out)
     }
 
     fn encoder_config(&self, canvas: Canvas, config: &Config) -> VideoEncoderConfig {
@@ -1282,9 +1323,7 @@ impl Engine {
             config.output.audio_bitrate_kbps,
             config.output.dynamic_bitrate,
         )?;
-        let hub = pipeline.hub.clone();
-        self.install(config, pipeline, |s| &mut s.pipelines[ix(canvas)])?;
-        Ok(hub)
+        self.install(config, pipeline, |s| &mut s.pipelines[ix(canvas)], |p| p.hub.clone())
     }
 
     /// El codificador de la grabación: el del directo del lienzo principal, o
@@ -1311,9 +1350,7 @@ impl Engine {
             ..self.encoder_config(Canvas::Main, config)
         };
         let pipeline = Pipeline::open(&cfg, config.output.audio_bitrate_kbps, false)?;
-        let opened = (pipeline.hub.clone(), pipeline.info, pipeline.requester());
-        self.install(config, pipeline, |s| &mut s.recording)?;
-        Ok(opened)
+        self.install(config, pipeline, |s| &mut s.recording, |p| (p.hub.clone(), p.info, p.requester()))
     }
 
     /// Suelta los codificadores que ya no emiten ni graban (y la sesión si no queda ninguno).
@@ -1457,13 +1494,24 @@ impl Engine {
 
     /// Como [`Self::add_destination`], sin Enhanced Broadcasting.
     fn add_regular_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
+        // La emisión pudo pararse mientras Twitch respondía (el fallback de Enhanced).
+        if !self.is_streaming() {
+            return Ok(());
+        }
         let dest = dest.for_stream();
         super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
         let canvas = config.dest_canvas(&dest);
         let hub = self.ensure_pipeline(canvas, config)?;
         self.inner.twitch_dests.lock().insert(dest.id, (canvas, dest.platform == Platform::Twitch));
-        self.ensure_audio_rates(std::slice::from_ref(&dest), config)?;
+        if let Err(e) = self.ensure_audio_rates(std::slice::from_ref(&dest), config) {
+            // Sin esto, el codificador recién abierto seguiría codificando para nadie.
+            self.end_idle_pipelines();
+            return Err(e);
+        }
         self.limit_bitrate(canvas, dest.platform.max_bitrate_kbps());
+        // Antes de `broadcaster.write()`: toman `session.lock()`, y otros hilos
+        // (estadísticas, bitrate) toman la sesión y luego el emisor.
+        let options = self.broadcast_options(canvas, config);
         let requester = self.requester(canvas);
         let mut broadcaster = hub.broadcaster.write();
         match broadcaster.as_mut() {
@@ -1473,7 +1521,7 @@ impl Engine {
                 *broadcaster = Some(Broadcaster::start(
                     self.inner.output_workers.clone(),
                     std::slice::from_ref(&dest),
-                    self.broadcast_options(canvas, config),
+                    options,
                     headers,
                     requester,
                 ));

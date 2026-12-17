@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -86,7 +86,8 @@ pub type EncodedSink = Box<dyn FnMut(Encoded) + Send>;
 
 enum Command {
     Frame { nv12: Vec<u8>, pts: i64, duration: i64, keyframe: bool },
-    Bitrate(u32),
+    /// Despierta al hilo para que aplique el bitrate pendiente.
+    Bitrate,
 }
 
 /// Fotogramas en cola como mucho: si el codificador no da abasto se descartan
@@ -107,6 +108,9 @@ pub struct H264Encoder {
     frame_bytes: usize,
     /// Búferes ya entregados al MFT, para el siguiente fotograma.
     spare: Spare,
+    /// Bitrate pedido que el hilo aún no aplicó (0: ninguno). Así cambiarlo no
+    /// espera a que haya sitio en la cola (se pide con candados del motor tomados).
+    bitrate: Arc<AtomicU32>,
 }
 
 type Spare = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
@@ -133,6 +137,8 @@ impl H264Encoder {
         let cfg = cfg.clone();
         let spare = Spare::default();
         let thread_spare = spare.clone();
+        let bitrate = Arc::new(AtomicU32::new(0));
+        let thread_bitrate = bitrate.clone();
         let thread = std::thread::Builder::new()
             .name("butake-live-h264".into())
             .spawn(move || {
@@ -149,6 +155,7 @@ impl H264Encoder {
                 };
                 let mut sink = sink;
                 encoder.spare = Some(thread_spare);
+                encoder.bitrate = Some(thread_bitrate);
                 let result = if encoder.is_async { encoder.run_async(&rx, &mut sink) } else { encoder.run_sync(&rx, &mut sink) };
                 if let Err(e) = result {
                     log::error!("El codificador {} ({}) falló: {e}", cfg.codec(), encoder.name);
@@ -160,7 +167,7 @@ impl H264Encoder {
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok((name, hardware))) => {
                 log::info!("Codificador {codec}: {name} ({})", if hardware { "hardware" } else { "software" });
-                Ok(Self { tx: std::sync::Mutex::new(Some(tx)), thread: std::sync::Mutex::new(Some(thread)), name, hardware, failed, dropped: Arc::default(), frame_bytes, spare })
+                Ok(Self { tx: std::sync::Mutex::new(Some(tx)), thread: std::sync::Mutex::new(Some(thread)), name, hardware, failed, dropped: Arc::default(), frame_bytes, spare, bitrate })
             }
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -206,8 +213,10 @@ impl H264Encoder {
     }
 
     pub fn set_bitrate(&self, kbps: u32) {
+        self.bitrate.store(kbps.max(1), Ordering::Relaxed);
+        // Sólo despierta al hilo; con la cola llena lo aplica con el siguiente fotograma.
         if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let _ = tx.send(Command::Bitrate(kbps));
+            let _ = tx.try_send(Command::Bitrate);
         }
     }
 
@@ -249,6 +258,7 @@ struct Mft {
     out_size: u32,
     cfg: H264Config,
     spare: Option<Spare>,
+    bitrate: Option<Arc<AtomicU32>>,
 }
 
 fn activates(flags: MFT_ENUM_FLAG, hevc: bool) -> Vec<IMFActivate> {
@@ -431,6 +441,7 @@ impl Mft {
                     out_size: info.cbSize.max(cfg.width * cfg.height),
                     cfg: cfg.clone(),
                     spare: None,
+                    bitrate: None,
                 })
             }
         };
@@ -457,7 +468,15 @@ impl Mft {
         }
     }
 
+    /// Aplica el bitrate pendiente, si lo hay.
+    fn apply_bitrate(&self) {
+        if let Some(kbps) = self.bitrate.as_ref().map(|b| b.swap(0, Ordering::Relaxed)).filter(|&k| k > 0) {
+            self.set_bitrate(kbps);
+        }
+    }
+
     fn feed(&self, nv12: &[u8], pts: i64, duration: i64, keyframe: bool) -> windows::core::Result<()> {
+        self.apply_bitrate();
         // SAFETY: el búfer tiene `len` bytes de capacidad y se escribe entre
         // Lock y Unlock; la muestra es local.
         unsafe {
@@ -480,7 +499,21 @@ impl Mft {
     }
 
     /// Saca un fotograma codificado. `Ok(false)` si el codificador necesita más entrada.
+    /// Recoge una salida del MFT. `false` si aún no tiene ninguna.
     fn pull(&mut self, sink: &mut EncodedSink) -> windows::core::Result<bool> {
+        // Tras un cambio de tipo (Quick Sync y AMD lo avisan con la primera
+        // salida) se vuelve a pedir enseguida: en el modo asíncrono, el aviso de
+        // «hay salida» ya se gastó, y esa salida es el primer keyframe.
+        for _ in 0..3 {
+            if let Some(got) = self.pull_once(sink)? {
+                return Ok(got);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Como `pull`; `None` si el MFT cambió su tipo de salida (hay que repetir).
+    fn pull_once(&mut self, sink: &mut EncodedSink) -> windows::core::Result<Option<bool>> {
         // SAFETY: si el MFT no da sus muestras, se le pasa una con un búfer de
         // `out_size`; los campos ManuallyDrop se sueltan siempre; el búfer se
         // lee entre Lock y Unlock.
@@ -504,7 +537,7 @@ impl Mft {
             drop(ManuallyDrop::take(&mut out[0].pEvents));
             match result {
                 Ok(()) => {}
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(false),
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(Some(false)),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     // El codificador cambió su tipo de salida: se acepta el que propone.
                     let proposed = self.mft.GetOutputAvailableType(self.output, 0)?;
@@ -512,11 +545,11 @@ impl Mft {
                     let info = self.mft.GetOutputStreamInfo(self.output)?;
                     self.provides_samples = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
                     self.out_size = info.cbSize.max(self.cfg.width * self.cfg.height);
-                    return Ok(true);
+                    return Ok(None);
                 }
                 Err(e) => return Err(e),
             }
-            let Some(sample) = sample else { return Ok(true) };
+            let Some(sample) = sample else { return Ok(Some(true)) };
             let buffer = sample.ConvertToContiguousBuffer()?;
             let (mut data, mut len) = (std::ptr::null_mut(), 0u32);
             buffer.Lock(&mut data, None, Some(&mut len))?;
@@ -535,7 +568,7 @@ impl Mft {
             if !annexb.is_empty() {
                 sink(Encoded { annexb, keyframe, pts });
             }
-            Ok(true)
+            Ok(Some(true))
         }
     }
 
@@ -555,7 +588,7 @@ impl Mft {
     fn run_sync(&mut self, rx: &Receiver<Command>, sink: &mut EncodedSink) -> windows::core::Result<()> {
         while let Ok(command) = rx.recv() {
             match command {
-                Command::Bitrate(kbps) => self.set_bitrate(kbps),
+                Command::Bitrate => self.apply_bitrate(),
                 Command::Frame { nv12, pts, duration, keyframe } => {
                     self.feed(&nv12, pts, duration, keyframe)?;
                     self.give_back(nv12);
@@ -587,7 +620,7 @@ impl Mft {
             }
             loop {
                 match rx.try_recv() {
-                    Ok(Command::Bitrate(kbps)) => self.set_bitrate(kbps),
+                    Ok(Command::Bitrate) => self.apply_bitrate(),
                     Ok(Command::Frame { nv12, pts, duration, keyframe }) => {
                         // Si se descarta el que pedía keyframe, lo pide el siguiente.
                         let mut keyframe = keyframe;
@@ -638,7 +671,7 @@ impl Mft {
                 if wanted > 0 && pending.is_empty() && open {
                     // Espera al siguiente fotograma sin dar vueltas en vacío.
                     match rx.recv_timeout(Duration::from_millis(5)) {
-                        Ok(Command::Bitrate(kbps)) => self.set_bitrate(kbps),
+                        Ok(Command::Bitrate) => self.apply_bitrate(),
                         Ok(Command::Frame { nv12, pts, duration, keyframe }) => pending.push_back((nv12, pts, duration, keyframe)),
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => {

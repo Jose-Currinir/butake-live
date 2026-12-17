@@ -4,6 +4,8 @@ name: Windows
 on:
   push:
     branches: [main]
+    # Una versión (vX.Y.Z): además sube el instalador a su release.
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -38,12 +40,15 @@ jobs:
       - name: Pruebas
         run: |
           $env:PATH = "C:\Program Files\NASM;$env:PATH"
-          cargo test --workspace -- --test-threads=4
+          cargo test --workspace --locked -- --test-threads=4
 
+      # Con el repositorio integrado, la app instalada busca sus actualizaciones.
       - name: Release
+        env:
+          BUTAKE_LIVE_REPO: ${{ github.repository }}
         run: |
           $env:PATH = "C:\Program Files\NASM;$env:PATH"
-          cargo build --release
+          cargo build --release --locked
 
       # Arranca la app y comprueba que sigue viva a los 15 s (sin ventana de consola).
       - name: Arranque
@@ -89,3 +94,26 @@ jobs:
             target/release/butake-live.exe
             dist/*-setup.exe
             dist/*-setup.exe.sha256
+
+  # Sólo con una etiqueta vX.Y.Z: sube el instalador y su suma a la release de
+  # esa versión (la crea scripts/release.sh; si aún no existe, se espera).
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: butake-live-windows
+      - name: Subir a la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          for i in $(seq 1 60); do
+            gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break
+            echo "Esperando a la release $TAG…"; sleep 60
+          done
+          gh release upload "$TAG" dist/*-setup.exe dist/*-setup.exe.sha256 --clobber -R "$GITHUB_REPOSITORY"

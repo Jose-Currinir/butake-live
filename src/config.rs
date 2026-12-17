@@ -2,11 +2,28 @@
 
 use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 static NEXT_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Sustituye `dst` por `tmp` de una vez. En Windows, el antivirus, el
+/// indexador o una carpeta sincronizada pueden tener `dst` abierto un momento
+/// («acceso denegado»): se reintenta unas veces antes de rendirse.
+pub fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(tmp, dst) {
+            // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+            Err(e) if cfg!(windows) && attempt < 5 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+            }
+            result => return result,
+        }
+    }
+}
 
 pub fn next_save_seq() -> u64 {
     NEXT_SAVE_SEQ.fetch_add(1, Ordering::Relaxed)
@@ -2239,7 +2256,7 @@ impl Config {
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         file.write_all(&data)?;
         file.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
+        replace_file(&tmp, &path)?;
         latest.insert(path, seq);
         Ok(())
     }

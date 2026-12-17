@@ -176,6 +176,16 @@ fn install_panic_hook() {
             let _ = writeln!(file, "{backtrace}");
             let _ = file.sync_data();
         }
+        // Windows: un pánico del hilo principal cierra la app sin consola ni
+        // aviso; se dice qué pasó y dónde está el registro.
+        #[cfg(windows)]
+        if std::thread::current().name() == Some("main") {
+            let log = path().map(|p| p.display().to_string()).unwrap_or_default();
+            platform::process::error_dialog(
+                "Butake Live",
+                &format!("Butake Live se cerró por un error inesperado.\n\n{info}\n\nRegistro: {log}"),
+            );
+        }
         previous(info);
     }));
 }

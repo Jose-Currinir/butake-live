@@ -155,6 +155,9 @@ const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
 /// Morado de Twitch.
 pub const TWITCH_PURPLE: u32 = 0x9146FF;
 
+/// Título de la ventana principal.
+pub const WINDOW_TITLE: &str = "Butake Live";
+
 /// Icono de Lucide incluido en la app (`icons/<name>.svg`).
 pub fn lucide(name: &'static str) -> Icon {
     Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
@@ -372,6 +375,9 @@ pub fn run() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1040.), px(640.))),
                     titlebar: Some(TitlebarOptions {
+                        // En macOS no se ve (barra transparente); en Windows lo usan la
+                        // barra de tareas, Alt+Tab y la segunda copia para encontrarla.
+                        title: Some(WINDOW_TITLE.into()),
                         // gpui-component coloca los semáforos para una barra de 34 px (y = 9);
                         // la nuestra es más alta, así que los bajamos para centrarlos.
                         traffic_light_position: Some(point(px(9.), px(9. + (main_view::TOP_HEIGHT - 34.) / 2.))),
@@ -383,7 +389,18 @@ pub fn run() {
                 |window, cx| cx.new(|cx| main_view::Shell::new(config, window, cx)),
             );
             if let Err(error) = opened {
-                eprintln!("{}", trf!("No se pudo abrir la ventana: {error:#}", "Could not open the window: {error:#}"));
+                let message = trf!("No se pudo abrir la ventana: {error:#}", "Could not open the window: {error:#}");
+                log::error!("{message}");
+                eprintln!("{message}");
+                // Windows: sin consola, un fallo así no se vería; se avisa con el registro.
+                #[cfg(windows)]
+                ::platform::process::error_dialog(
+                    "Butake Live",
+                    &match crate::logging::path() {
+                        Some(log) => format!("{message}\n\n{}: {}", tr("Registro", "Log"), log.display()),
+                        None => message,
+                    },
+                );
                 cx.quit();
                 return;
             }

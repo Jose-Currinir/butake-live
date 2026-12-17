@@ -1,4 +1,4 @@
-; Instalador de Butake Live para Windows (Inno Setup 6).
+﻿; Instalador de Butake Live para Windows (Inno Setup 6).
 ;
 ;   iscc /DAppVersion=X.Y.Z resources\windows\butake-live.iss
 ;
@@ -23,6 +23,9 @@ AppName=Butake Live
 AppVersion={#AppVersion}
 AppVerName=Butake Live {#AppVersion}
 AppPublisher=Butake Live
+AppPublisherURL=https://github.com/Jose-Currinir/butake-live
+AppSupportURL=https://github.com/Jose-Currinir/butake-live/issues
+AppUpdatesURL=https://github.com/Jose-Currinir/butake-live/releases
 AppCopyright=GPL-3.0. Based on Midulive by midudev (https://github.com/midudev/midulive)
 VersionInfoVersion={#NumericVersion}
 VersionInfoProductVersion={#NumericVersion}
@@ -36,7 +39,9 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Windows 10 1903 o posterior: lo que pide Windows.Graphics.Capture sin borde amarillo y sin cursor.
 MinVersion=10.0.18362
-LicenseFile={#Root}\LICENSE
+; La GPL no pide aceptarla: se instala como LICENSE.txt, sin página que obligue a leerla.
+; El idioma del instalador es el de Windows, sin preguntarlo.
+ShowLanguageDialog=auto
 SetupIconFile=butake-live.ico
 UninstallDisplayIcon={app}\butake-live.exe
 UninstallDisplayName=Butake Live
@@ -69,3 +74,25 @@ Name: "{autodesktop}\Butake Live"; Filename: "{app}\butake-live.exe"; Tasks: des
 
 [Run]
 Filename: "{app}\butake-live.exe"; Description: "{cm:LaunchProgram,Butake Live}"; Flags: nowait postinstall skipifsilent
+
+; Lo que la app deja en %LOCALAPPDATA% y se puede regenerar: registro, datos de
+; las páginas web (WebView2) y descargas de actualizaciones.
+[UninstallDelete]
+Type: filesandordirs; Name: "{localappdata}\ButakeLive\Logs"
+Type: filesandordirs; Name: "{localappdata}\ButakeLive\WebView2"
+Type: filesandordirs; Name: "{localappdata}\ButakeLive\Update"
+Type: dirifempty; Name: "{localappdata}\ButakeLive"
+
+[CustomMessages]
+es.DeleteSettings=¿Borrar también tu configuración (escenas, destinos y claves guardadas)?%n%nSi vas a reinstalar Butake Live, elige «No» para conservarla.
+en.DeleteSettings=Also delete your settings (scenes, destinations and saved keys)?%n%nIf you plan to reinstall Butake Live, choose "No" to keep them.
+
+[Code]
+// La configuración (%APPDATA%\ButakeLive) se conserva salvo que se pida
+// borrarla; al desinstalar en silencio (actualizaciones, scripts) no se pregunta.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
+    if MsgBox(CustomMessage('DeleteSettings'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      DelTree(ExpandConstant('{userappdata}\ButakeLive'), True, True, True);
+end;

@@ -52,6 +52,8 @@ pub struct VideoEncoder {
     /// Calidades de Twitch Enhanced: los keyframes los decide un reloj común
     /// (todas en el mismo fotograma del lienzo), con su intervalo en segundos.
     group: Option<(Arc<KeyframeClock>, u32)>,
+    /// pts (ms) del último fotograma enviado; `u64::MAX` antes del primero.
+    last_pts: AtomicU64,
 }
 
 /// Lo que comparte el codificador con el hilo que lo recrea.
@@ -160,7 +162,14 @@ impl VideoEncoder {
             lost: AtomicU64::new(0),
             track,
         });
-        Ok(Self { shared, bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps), keyframe: AtomicBool::new(true), encoded, group })
+        Ok(Self {
+            shared,
+            bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
+            keyframe: AtomicBool::new(true),
+            encoded,
+            group,
+            last_pts: AtomicU64::new(u64::MAX),
+        })
     }
 
     fn current(&self) -> Arc<H264Encoder> {
@@ -267,10 +276,24 @@ impl VideoEncoder {
             self.shared.lost.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        // Al pasar de una lectura a otra (con y sin alerta) puede llegar un
+        // fotograma más antiguo que el último: repetir o retroceder el pts rompe
+        // el FLV y el MP4.
+        let last = self.last_pts.load(Ordering::Relaxed);
+        if last != u64::MAX && pts_ms <= last {
+            return false;
+        }
         let keyframe = self.keyframe.swap(false, Ordering::Relaxed) || scheduled;
         let accepted = encoder.submit(nv12, pts_ms as i64 * 10_000, duration_ms.max(1) as i64 * 10_000, keyframe);
-        if !accepted && keyframe {
-            self.keyframe.store(true, Ordering::Relaxed);
+        if accepted {
+            self.last_pts.store(pts_ms, Ordering::Relaxed);
+        } else if keyframe {
+            match &self.group {
+                // En grupo, un keyframe que se pierde se pide a todas las calidades:
+                // si sólo lo repitiera ésta, caería en otro fotograma que las demás.
+                Some((clock, _)) => clock.request(KeyframeNeed::Now),
+                None => self.keyframe.store(true, Ordering::Relaxed),
+            }
         }
         accepted
     }

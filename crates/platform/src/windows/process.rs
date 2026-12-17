@@ -222,3 +222,67 @@ pub fn attach_parent_console() {
     // SAFETY: sin argumentos que validar; si no hay consola, falla y se ignora.
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
+
+/// Candado de instancia única: mientras vive, otra copia de la app lo ve.
+pub struct InstanceLock(isize);
+
+// SAFETY: el handle del mutex sólo se cierra al soltarlo.
+unsafe impl Send for InstanceLock {}
+unsafe impl Sync for InstanceLock {}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: handle propio y válido; se cierra una sola vez.
+            unsafe { CloseHandle(self.0 as _) };
+        }
+    }
+}
+
+/// Toma el candado de instancia única `name` (por sesión de usuario). `None`
+/// si otra copia de la app ya lo tiene.
+pub fn single_instance(name: &str) -> Option<InstanceLock> {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let wide: Vec<u16> = format!("Local\\{name}").encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: nombre terminado en cero, vivo durante la llamada; sin atributos.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+    // SAFETY: sin argumentos; lee el error de la llamada anterior de este hilo.
+    let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if handle.is_null() {
+        // Sin mutex (raro): mejor abrir la app que no abrirla.
+        return Some(InstanceLock(0));
+    }
+    let lock = InstanceLock(handle as isize);
+    (!existed).then_some(lock)
+}
+
+/// Trae al frente la ventana de nivel superior titulada `title` (la de la
+/// otra copia de la app). `true` si la encontró.
+pub fn focus_window(title: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: título terminado en cero; sin clase.
+    let window = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+    if window.is_null() {
+        return false;
+    }
+    // SAFETY: ventana válida recién encontrada; llamadas sin memoria compartida.
+    unsafe {
+        if IsIconic(window) != 0 {
+            ShowWindow(window, SW_RESTORE);
+        }
+        SetForegroundWindow(window);
+    }
+    true
+}
+
+/// Avisa con un diálogo de error del sistema: la app no tiene consola, y un
+/// fallo al arrancar no se vería en ninguna parte.
+pub fn error_dialog(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (title, text) = (wide(title), wide(text));
+    // SAFETY: cadenas terminadas en cero, vivas durante la llamada; sin ventana dueña.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+}

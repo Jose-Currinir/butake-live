@@ -275,6 +275,10 @@ impl Readback {
             for (staging, source) in self.slots[slot].0.iter().zip(sources) {
                 device.context.CopyResource(staging, *source);
             }
+            // Nada en este contexto presenta: sin Flush, las copias podrían
+            // quedarse en la cola y cada lectura sin espera fallaría hasta llenar
+            // el anillo (más retraso y esperas con el candado del dispositivo).
+            device.context.Flush();
         }
         self.slots[slot].1 = Some(tag);
         self.next = (slot + 1) % READBACK_DEPTH;
@@ -409,23 +413,45 @@ fn compile_with(entry: PCSTR, target: PCSTR, area: bool) -> Result<Vec<u8>, Stri
     }
 }
 
+/// Sombreadores compilados: los mismos para todos los `Renderer`.
+struct Bytecode {
+    vs: Vec<u8>,
+    ps: Vec<u8>,
+    ps_y: Vec<u8>,
+    ps_uv: Vec<u8>,
+}
+
+/// Se compilan una vez: `D3DCompile` tarda (cientos de ms) y un vídeo girado o
+/// recortado crea un `Renderer` en cada vuelta de su bucle.
+fn bytecode() -> Result<&'static Bytecode, String> {
+    static CODE: std::sync::OnceLock<Result<Bytecode, String>> = std::sync::OnceLock::new();
+    CODE.get_or_init(|| {
+        Ok(Bytecode {
+            vs: compile(s!("vs"), s!("vs_4_0"))?,
+            ps: compile_ps(s!("ps"))?,
+            ps_y: compile_ps(s!("ps_y"))?,
+            ps_uv: compile_ps(s!("ps_uv"))?,
+        })
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
 impl Renderer {
     pub fn new() -> Result<Self, String> {
         let device = d3d::device().ok_or("sin Direct3D 11")?;
-        let vs_code = compile(s!("vs"), s!("vs_4_0"))?;
-        let ps_code = compile_ps(s!("ps"))?;
-        let ps_y_code = compile_ps(s!("ps_y"))?;
-        let ps_uv_code = compile_ps(s!("ps_uv"))?;
+        let code = bytecode()?;
+        let (vs_code, ps_code, ps_y_code, ps_uv_code) = (code.vs.as_slice(), code.ps.as_slice(), code.ps_y.as_slice(), code.ps_uv.as_slice());
         let create = || -> windows::core::Result<Renderer> {
             // SAFETY: descripciones válidas y salidas locales del dispositivo compartido.
             unsafe {
                 let d = &device.device;
                 let (mut vs, mut ps) = (None, None);
-                d.CreateVertexShader(&vs_code, None, Some(&mut vs))?;
-                d.CreatePixelShader(&ps_code, None, Some(&mut ps))?;
+                d.CreateVertexShader(vs_code, None, Some(&mut vs))?;
+                d.CreatePixelShader(ps_code, None, Some(&mut ps))?;
                 let (mut ps_y, mut ps_uv) = (None, None);
-                d.CreatePixelShader(&ps_y_code, None, Some(&mut ps_y))?;
-                d.CreatePixelShader(&ps_uv_code, None, Some(&mut ps_uv))?;
+                d.CreatePixelShader(ps_y_code, None, Some(&mut ps_y))?;
+                d.CreatePixelShader(ps_uv_code, None, Some(&mut ps_uv))?;
                 let mut constants = None;
                 let desc = D3D11_BUFFER_DESC {
                     ByteWidth: std::mem::size_of::<Constants>() as u32,
