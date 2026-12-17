@@ -4,13 +4,26 @@ Esta guía es para un agente de IA (Claude, Codex, Antigravity u otro) que ayuda
 
 Versión de la app: **0.5.0**. Repositorio: <https://github.com/Jose-Currinir/butake-live>.
 
+> **Para la persona: cómo usar esta guía**
+>
+> Abre tu agente (Claude, Codex, Antigravity…) y pégale este mensaje:
+>
+> ```text
+> Ayúdame a instalar Butake Live en mi Windows y a conectarlo a mis plataformas de streaming.
+> Lee y sigue esta guía al pie de la letra, empezando por las secciones 0 y 1:
+> https://raw.githubusercontent.com/Jose-Currinir/butake-live/main/docs/AGENTE-INSTALAR-Y-CONECTAR.md
+> Hazme primero las preguntas de la sección 1 y dime qué partes vas a hacer tú y cuáles yo.
+> ```
+>
+> Si tu agente no puede abrir enlaces, descarga el archivo desde esa dirección y adjúntalo al chat. Para preparar un directo otro día, pégale el mismo enlace y dile: «Prepárame el directo de hoy (sección 7)».
+
 ---
 
 ## 0. Reglas para el agente
 
 1. **Las contraseñas y los códigos de verificación los escribe siempre la persona.** El agente no inicia sesión por ella. Si una página pide contraseña, código 2FA, captcha o confirmar la identidad, el agente se detiene y le pide a la persona que lo haga en esa ventana.
 2. **Autorizar una app (OAuth) y aceptar condiciones lo decide la persona.** Antes de pulsar «Autorizar», «Permitir», «Continuar» o «Acepto», el agente explica qué se concede y espera un «sí».
-3. **Las claves de emisión y los secretos no salen del equipo.** No se pegan en el chat, en issues ni en ningún servicio. Tampoco se escriben en archivos del repositorio. Solo se escriben en la app o en su `config.json` (ver la sección 4).
+3. **Las claves de emisión y los secretos no salen del equipo.** No se pegan en el chat, en issues ni en ningún servicio. Tampoco se escriben en archivos del repositorio. Solo se escriben en la app o en su `config.json` (ver la sección 5).
 4. **No se desactivan protecciones de Windows** (SmartScreen, antivirus, UAC). Si Windows avisa, la persona decide.
 5. **Al terminar, el agente informa de qué quedó conectado, qué falta y por qué.** Si un paso falló, lo dice con el mensaje de error.
 
@@ -29,11 +42,85 @@ Todo lo demás lo puede hacer el agente: crear las apps de desarrollador, copiar
 
 ---
 
-## 1. Instalar en Windows
+## 1. Antes de empezar: preguntas, modo de trabajo y registro
+
+### 1.1 Preguntas iniciales
+
+El agente hace estas preguntas **antes de tocar nada** y adapta el plan a las respuestas. No hace crear apps ni cuentas que la persona no va a usar.
+
+1. ¿Ya tienes Butake Live instalada? Si es así, ¿qué versión aparece en Ajustes (abajo a la izquierda)?
+2. ¿En qué plataformas quieres emitir? (YouTube, Twitch, Kick, Instagram, TikTok, Facebook, X, otra por RTMP)
+3. ¿Quieres el chat de YouTube o Twitch dentro de la app? Si no, basta con pegar la clave a mano y no hace falta crear apps de desarrollador (ver la tabla de la sección 3).
+4. Solo si eligió Instagram: ¿tu cuenta es profesional (de creador o de empresa)?
+5. Solo si eligió TikTok: ¿ves «URL del servidor» y «Clave» en <https://livecenter.tiktok.com/producer>?
+6. Solo si eligió Twitch o Kick: ¿tienes activada la verificación en dos pasos en esa plataforma?
+7. ¿Vas a emitir en vertical (Instagram, TikTok o Shorts) además de en horizontal?
+8. ¿Tienes ya abierta tu sesión de cada plataforma en el navegador?
+
+Con las respuestas, el agente presenta un plan corto: qué plataformas se conectan, en qué orden y qué hará la persona en cada una. Después espera un «sí» para empezar.
+
+**Orden recomendado:**
+
+1. Instalar y comprobar (sección 2).
+2. Plataformas con clave fija y sin app de desarrollador: Facebook, X, RTMP.
+3. Twitch.
+4. Kick.
+5. YouTube (la más larga, por Google Cloud).
+6. Instagram y TikTok, que se preparan justo antes de cada directo (sección 7).
+
+### 1.2 Modo de trabajo según lo que puede hacer el agente
+
+El agente mira qué herramientas tiene y elige un modo. Si tiene dudas, se lo dice a la persona.
+
+| El agente tiene… | Modo | Cómo trabaja |
+| --- | --- | --- |
+| Solo chat | **Guía paso a paso** | Da **un paso cada vez**, con el texto exacto de cada botón y cada campo, y espera a que la persona diga «hecho» o mande una captura. Los comandos de PowerShell se los da para que los copie y pegue. |
+| Consola o terminal en el Windows de la persona | **Comandos** | Ejecuta él mismo la instalación, la comprobación y la sección 5 (configuración por archivo). Las webs de las plataformas las sigue guiando como en el modo anterior. |
+| Navegador controlable | **Navegador** | Rellena él los formularios de dev.twitch.tv, Google Cloud y Kick, y copia los Client ID. Se detiene en cada inicio de sesión y en cada «Autorizar» (reglas 1 y 2). |
+| Control del escritorio (computer use) | **Completo** | Además, maneja la ventana de Butake Live: pega los datos en Ajustes y pulsa «Probar» y «Conectar». |
+
+En todos los modos:
+
+- Un paso cada vez. Se comprueba que ha salido bien antes de pasar al siguiente.
+- Si la persona manda una captura donde se ve una clave o un secreto, el agente no lo repite en su respuesta y le recuerda que no hace falta enseñarlo (regla 3).
+- Los Client ID de Twitch, Google y Kick **no son secretos** y se pueden mencionar. Los **secretos de cliente y las claves de emisión, sí**.
+
+### 1.3 Registro de avance
+
+Para poder retomar si la sesión se corta, el agente lleva un registro en el equipo de la persona: `%USERPROFILE%\Documents\ButakeLive-conexiones.md`. Si no puede escribir archivos, lo mantiene en el chat y se lo da a la persona al final para que lo guarde.
+
+**El registro nunca contiene claves, secretos ni tokens.** Sí puede contener los Client ID y los nombres de las apps creadas.
+
+Plantilla:
+
+```markdown
+# Butake Live: estado de las conexiones
+Actualizado: AAAA-MM-DD
+
+| Paso | Estado | Notas |
+| --- | --- | --- |
+| Instalación | pendiente / hecho | versión instalada |
+| Twitch | pendiente / app creada / conectado / no se usa | nombre de la app, Client ID |
+| YouTube | pendiente / proyecto creado / cliente creado / conectado / no se usa | proyecto de Google Cloud, «Prueba» o «En producción» |
+| Kick | pendiente / app creada / conectado / no se usa | |
+| Instagram | no se usa / cuenta profesional lista | clave nueva en cada directo |
+| TikTok | no se usa / con acceso RTMP / sin acceso | clave nueva en cada directo |
+| Facebook / X / RTMP | pendiente / hecho / no se usa | |
+| Prueba sin público | pendiente / hecho | plataforma y resultado |
+
+## Siguiente paso
+(lo que falta, quién lo hace)
+```
+
+**Al empezar cualquier sesión**, el agente pregunta si existe este registro (o lo lee, si tiene acceso a archivos) y continúa desde el primer paso que no esté hecho. **Al terminar cada plataforma**, lo actualiza.
+
+---
+
+## 2. Instalar en Windows
 
 Requisitos: Windows 10 1903 o posterior, o Windows 11, de 64 bits. No hacen falta permisos de administrador: se instala solo para el usuario actual.
 
-### 1.1 Descargar y verificar
+### 2.1 Descargar y verificar
 
 En PowerShell:
 
@@ -54,7 +141,7 @@ Si el SHA-256 no coincide, **no se instala**: se borra la descarga y se vuelve a
 
 Sin PowerShell, la persona puede descargar `ButakeLive-<versión>-windows-x64-setup.exe` desde <https://github.com/Jose-Currinir/butake-live/releases/latest>.
 
-### 1.2 Instalar
+### 2.2 Instalar
 
 Para instalar sin preguntas (crea el acceso en el menú Inicio, no en el escritorio):
 
@@ -75,7 +162,7 @@ Dónde queda cada cosa:
 
 Para actualizar se usa el mismo instalador: la app avisa sola cuando hay una versión nueva y la instala sin perder los ajustes.
 
-### 1.3 Comprobar la instalación
+### 2.3 Comprobar la instalación
 
 Esta prueba compone, codifica y graba unos segundos sin abrir la ventana y sin tocar los ajustes de la persona:
 
@@ -95,7 +182,7 @@ Después se abre la app normalmente (menú Inicio → Butake Live). Solo puede h
 
 ---
 
-## 2. Cómo conecta la app con cada plataforma
+## 3. Cómo conecta la app con cada plataforma
 
 | Plataforma | Cómo se obtiene la clave | Qué hace falta | ¿Chat en la app? |
 | --- | --- | --- | --- |
@@ -108,7 +195,17 @@ Después se abre la app normalmente (menú Inicio → Butake Live). Solo puede h
 | **X** | Se pega a mano | X Premium | No |
 | **RTMP personalizado** | Se pega a mano | Cualquier servidor RTMP o RTMPS | No |
 
-El instalador publicado **no trae Client ID integrados**. Por eso, para usar «Conectar» en YouTube, Twitch y Kick, primero hay que crear una app de desarrollador gratuita en cada plataforma y pegar sus datos en la app (sección 3). Se hace una sola vez.
+El instalador publicado **no trae Client ID integrados**. Por eso, para usar «Conectar» en YouTube, Twitch y Kick, primero hay que crear una app de desarrollador gratuita en cada plataforma y pegar sus datos en la app (sección 4). Se hace una sola vez.
+
+**Atajo sin apps de desarrollador:** en YouTube, Twitch y Kick también se puede copiar la clave de emisión desde su web y pegarla a mano, como en las demás. Las claves de estas tres no cambian entre directos. Se pierde lo que da «Conectar»:
+- el chat en la app (YouTube y Twitch);
+- editar el título y la categoría de Twitch;
+- recuperar la clave sola si se cambia.
+
+Dónde está cada clave:
+- **YouTube**: YouTube Studio → Emitir en directo → Clave de emisión.
+- **Twitch**: Panel de control del creador → Configuración → Emisión.
+- **Kick**: Dashboard → Settings → Stream URL & Key. Aquí se pega también la URL del servidor.
 
 Dentro de la app hay dos sitios importantes:
 
@@ -119,11 +216,11 @@ En cada campo de clave se puede pegar también la URL completa (`rtmps://servido
 
 ---
 
-## 3. Conectar cada plataforma
+## 4. Conectar cada plataforma
 
 En todas, la persona debe tener abierta su sesión en el navegador antes de empezar (regla 1).
 
-### 3.1 Twitch
+### 4.1 Twitch
 
 **Crear la app (una vez):**
 
@@ -143,7 +240,7 @@ En todas, la persona debe tener abierta su sesión en el navegador antes de empe
 
 **Opcional:** en el destino Twitch se pueden activar **Enhanced Broadcasting**, que envía varias calidades a la vez, y **Modo prueba**, en el que Twitch recibe la emisión pero no la publica.
 
-### 3.2 YouTube
+### 4.2 YouTube
 
 **Requisito previo:** el canal debe tener activadas las emisiones en directo. La persona entra en <https://www.youtube.com/features>. Si es la primera vez, YouTube pide verificar el teléfono y **puede tardar hasta 24 horas** en habilitarlas.
 
@@ -171,7 +268,7 @@ En todas, la persona debe tener abierta su sesión en el navegador antes de empe
 
 **Opcional:** para emitir a la vez en horizontal y en vertical (Shorts), usar **Ajustes → Emisión → Añadir YouTube vertical**. Ese destino usa el lienzo vertical, que se activa en Ajustes → Vídeo.
 
-### 3.3 Kick
+### 4.3 Kick
 
 **Crear la app (una vez):**
 
@@ -190,7 +287,7 @@ En todas, la persona debe tener abierta su sesión en el navegador antes de empe
 
 **Comprobar:** el destino Kick tiene clave y «Verificar sesión» responde bien. El chat de Kick no aparece en la app, y es lo esperado.
 
-### 3.4 Instagram
+### 4.4 Instagram
 
 Instagram no deja que apps de terceros obtengan la clave. Además, **da una clave nueva en cada directo**. Por eso este paso se repite antes de cada emisión.
 
@@ -214,7 +311,7 @@ Instagram no deja que apps de terceros obtengan la clave. Además, **da una clav
 
 Con la sesión de Instagram abierta en el navegador, un agente con acceso al navegador puede hacer los pasos 1 a 3 por la persona antes de cada directo. El paso 4, salir en directo, lo confirma la persona.
 
-### 3.5 TikTok
+### 4.5 TikTok
 
 TikTok solo da la clave RTMP a **cuentas con acceso a LIVE por RTMP**. Los requisitos los decide TikTok, cambian según el país y suelen incluir un mínimo de seguidores y de edad de la cuenta. La clave también **cambia en cada directo**.
 
@@ -228,21 +325,21 @@ TikTok solo da la clave RTMP a **cuentas con acceso a LIVE por RTMP**. Los requi
 
 TikTok también usa el **lienzo vertical**.
 
-### 3.6 Facebook
+### 4.6 Facebook
 
 En <https://www.facebook.com/live/producer>, pulsar **Software de streaming** y copiar la clave. Para no tener que cambiarla en cada directo, activar **Usar clave de transmisión persistente**. Después pegarla en Ajustes → Emisión → Facebook.
 
-### 3.7 X
+### 4.7 X
 
 Solo para cuentas **X Premium**. En <https://x.com/i/live-studio> (Media Studio → Producer → Sources), crear una fuente **RTMP**. Copiar el servidor y la clave a Ajustes → Emisión → X.
 
-### 3.8 RTMP personalizado
+### 4.8 RTMP personalizado
 
 Para Restream, un servidor propio, etc. Ajustes → Emisión → **RTMP personalizado** → pegar el servidor (`rtmp://…` o `rtmps://…`) y la clave.
 
 ---
 
-## 4. Configurar sin la interfaz (para agentes con acceso a archivos)
+## 5. Configurar sin la interfaz (para agentes con acceso a archivos)
 
 Si el agente no puede manejar la ventana de la app, puede escribir los datos directamente en `config.json`. Esto vale para destinos, claves, Client ID y secretos. Al abrir la app, todo lo secreto se pasa solo a `secrets.bin`, cifrado con DPAPI, y se borra de `config.json`.
 
@@ -299,7 +396,7 @@ Si el agente no puede manejar la ventana de la app, puede escribir los datos dir
 
 ---
 
-## 5. Comprobación final
+## 6. Comprobación final
 
 El agente repasa esta lista y se la presenta a la persona:
 
@@ -328,7 +425,7 @@ Select-String -Path "$env:LOCALAPPDATA\ButakeLive\Logs\butake-live.log" -Pattern
 | «Probar» de Twitch falla | Client ID mal copiado o app de tipo «Confidencial» | Volver a copiarlo, o crear la app como **Pública** |
 | Google: `redirect_uri_mismatch` | El cliente no es «App de escritorio» | Crear un cliente nuevo de tipo **App de escritorio** |
 | Google: `access_denied` o «app no verificada» sin opción de seguir | El correo no está en usuarios de prueba | Añadirlo en Público → Usuarios de prueba, o publicar la app |
-| YouTube pide reconectar cada semana | La app de Google está en «Prueba» | Publicarla (sección 3.2, paso 5) |
+| YouTube pide reconectar cada semana | La app de Google está en «Prueba» | Publicarla (sección 4.2, paso 5) |
 | YouTube no da clave | Directos no habilitados en el canal | <https://www.youtube.com/features>; puede tardar 24 h |
 | Kick: error de redirección | URL distinta de `http://127.0.0.1:47913/callback` | Corregirla en kick.com/settings/developer |
 | Instagram o TikTok no reciben señal | Clave de un directo anterior | Sacar una clave nueva y pegarla |
@@ -337,14 +434,58 @@ Select-String -Path "$env:LOCALAPPDATA\ButakeLive\Logs\butake-live.log" -Pattern
 
 ---
 
-## 6. Desinstalar o empezar de cero
+## 7. Rutina de cada directo
+
+Cuando la persona diga algo como «prepárame el directo», el agente sigue esta lista:
+
+1. **Lee el registro** (sección 1.3) para saber qué plataformas usa la persona.
+2. **Abre Butake Live.** Si ofrece una actualización y no hay prisa, se acepta: los ajustes no se pierden.
+3. **Twitch, YouTube y Kick** no necesitan nada: la clave se mantiene.
+   - Si «Verificar sesión» falla, se vuelve a pulsar «Conectar».
+   - YouTube con la app de Google en «Prueba» caduca cada 7 días.
+4. **Instagram** (sección 4.4): crear el directo en instagram.com, copiar la URL y la clave nuevas y pegarlas en el destino. La pestaña de Instagram queda abierta.
+5. **TikTok** (sección 4.5): sacar la clave nueva en LIVE Producer y pegarla.
+6. **Facebook**: solo hace falta una clave nueva si no se activó la clave persistente.
+7. **Revisión rápida en la app:**
+   - Los destinos de hoy están activados y los que no se usan, desactivados. Debajo del botón de emitir pone «Emitirás a N destinos».
+   - El lienzo vertical está activado si hay Instagram, TikTok o YouTube vertical.
+   - El micrófono se mueve en el mezclador y la escena muestra lo que debe.
+   - Los avisos de comprobación previa (micro en silencio, fuente en negro, destino sin clave) están resueltos.
+8. **Avisar a la persona de que está todo listo.** **La persona** mantiene pulsado «Iniciar transmisión». En Instagram y TikTok pulsa además el botón de salir en directo de la plataforma cuando llegue la señal.
+9. **Al terminar el directo**, en Instagram y TikTok la clave usada ya no sirve. La app avisará la próxima vez.
+
+El agente no inicia la transmisión por su cuenta: salir en directo es público y lo decide la persona.
+
+---
+
+## 8. Si una web no coincide con la guía
+
+Twitch, Google, Kick, Instagram y TikTok cambian sus páginas a menudo. Si un botón, un menú o un campo no está donde dice esta guía:
+
+1. **Buscar el equivalente** por su función, no por el texto exacto. Por ejemplo, «Credenciales», «Clientes» o «Credentials» para el cliente OAuth de Google.
+2. **Buscar la documentación oficial actual** de la plataforma, si el agente puede buscar en la web:
+   - Twitch: «register app dev.twitch.tv».
+   - Google: «create OAuth client ID desktop app».
+   - Kick: «docs.kick.com OAuth app».
+   - Instagram: «Instagram Live Producer stream key».
+   - TikTok: «TikTok LIVE Producer stream key».
+3. **Mantener lo que no cambia**:
+   - Las direcciones de retorno exactas: `http://localhost` en Twitch y `http://127.0.0.1:47913/callback` en Kick.
+   - El tipo de cliente: Público en Twitch, App de escritorio en Google.
+   - Los permisos de Kick: `user:read channel:read streamkey:read`.
+4. **Si no lo encuentra**, pedir a la persona una captura de la página y decidir con ella. No se inventan pasos.
+5. **Si la app se comporta distinto a esta guía** (un botón con otro nombre, un error nuevo), leer el registro (sección 6). Con permiso de la persona, abrir un *issue* en <https://github.com/Jose-Currinir/butake-live/issues> con el error, sin claves ni datos personales.
+
+---
+
+## 9. Desinstalar o empezar de cero
 
 - **Cerrar todas las sesiones:** Ajustes → Cuentas y seguridad → **Borrar todas las credenciales** (se pulsa dos veces). Revoca los tokens y no deja ningún secreto en el equipo.
 - **Desinstalar:** Configuración de Windows → Aplicaciones → Butake Live → Desinstalar. Al final pregunta si también se borran los ajustes.
 
 ---
 
-## 7. macOS
+## 10. macOS
 
 No hay instalador publicado para macOS: se compila desde el código fuente (ver «Compilar» en el `README.md`). Lo que dice esta guía sobre las plataformas vale igual. Solo cambian las rutas:
 

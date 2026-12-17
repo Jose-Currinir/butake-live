@@ -4,11 +4,12 @@ Lo leen Codex, Antigravity, Claude y otros agentes que trabajen en este reposito
 
 ## Si te piden instalar Butake Live o conectar plataformas
 
-Sigue [docs/AGENTE-INSTALAR-Y-CONECTAR.md](docs/AGENTE-INSTALAR-Y-CONECTAR.md). Cubre:
+Sigue [docs/AGENTE-INSTALAR-Y-CONECTAR.md](docs/AGENTE-INSTALAR-Y-CONECTAR.md). Empieza por las reglas (sección 0) y las preguntas iniciales (sección 1). Cubre:
 
 - la instalación en Windows (descarga, verificación SHA-256, instalación silenciosa y prueba);
 - la conexión de YouTube, Twitch, Kick, Instagram, TikTok, Facebook, X y RTMP;
-- la configuración por archivo y la comprobación final.
+- la configuración por archivo y la comprobación final;
+- la rutina de cada directo y qué hacer si una web cambia.
 
 Las contraseñas, los códigos 2FA y las autorizaciones OAuth las hace siempre la persona.
 
