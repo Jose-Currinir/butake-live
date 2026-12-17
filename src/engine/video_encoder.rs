@@ -34,106 +34,7 @@ pub struct VideoEncoderConfig {
 
 pub type PacketSink = Box<dyn Fn(MediaPacket) + Send + Sync>;
 
-/// Para qué hace falta un keyframe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyframeNeed {
-    /// Un destino o una grabación empieza (o se resincroniza): en el siguiente frame.
-    Now,
-    /// Un destino descartó frames por congestión. Basta el siguiente GOP: un
-    /// keyframe forzado lo pagarían en calidad todos los destinos del codificador.
-    Recovery,
-}
-
-/// Pide un keyframe en la pista indicada (`None`: todas).
-pub type KeyframeRequester = Arc<dyn Fn(Option<u8>, KeyframeNeed) + Send + Sync>;
-
-/// Momento del lienzo de un frame. Los GOP se cuentan en ticks del lienzo,
-/// así todas las calidades de un lienzo ponen el keyframe en el mismo frame
-/// (Twitch Enhanced las corta a la vez para cambiar de calidad).
-#[derive(Clone, Copy, Debug)]
-pub struct FrameTick {
-    /// Tick del lienzo desde que empezó la codificación.
-    pub index: u64,
-    /// Ticks por segundo del lienzo.
-    pub fps: u32,
-    /// Un GOP sólo empieza en ticks múltiplos de este valor: los que reciben
-    /// todos los codificadores del lienzo (mcm de sus divisores).
-    pub align: u64,
-}
-
-/// Una petición de recuperación sólo adelanta el keyframe si el siguiente GOP
-/// tardaría más que esto (intervalos de keyframe largos).
-const RECOVERY_MAX_WAIT_SEC: u64 = 3;
-/// Sin GOP previo.
-const NO_GOP: u64 = u64::MAX;
-
-/// Cuándo va cada keyframe. Las calidades de Twitch Enhanced comparten uno: el
-/// primer codificador que pasa por un tick decide por todos. Si no, una
-/// petición que llega mientras se codifica un tick (desde el hilo de un
-/// destino) caería en ese tick en unas calidades y en el siguiente en otras.
-pub struct KeyframeClock(Mutex<ClockState>);
-
-struct ClockState {
-    now: bool,
-    recovery: bool,
-    /// GOP (tick / ticks por GOP) del último keyframe programado.
-    last_gop: u64,
-    last_key_tick: u64,
-    /// Último tick decidido y si llevaba keyframe.
-    decided: Option<(u64, bool)>,
-}
-
-impl KeyframeClock {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(ClockState {
-            now: true,
-            recovery: false,
-            last_gop: NO_GOP,
-            last_key_tick: NO_GOP,
-            decided: None,
-        })))
-    }
-
-    fn request(&self, need: KeyframeNeed) {
-        let mut state = self.0.lock();
-        match need {
-            KeyframeNeed::Now => state.now = true,
-            KeyframeNeed::Recovery => state.recovery = true,
-        }
-    }
-
-    /// ¿Va un keyframe en este tick? Al empezar cada GOP, cuando se pidió uno
-    /// para ya o cuando una recuperación esperaría demasiado al siguiente GOP.
-    fn decide(&self, tick: FrameTick, keyframe_sec: u32) -> bool {
-        let mut state = self.0.lock();
-        if let Some((index, keyframe)) = state.decided
-            && index == tick.index
-        {
-            return keyframe;
-        }
-        if !tick.index.is_multiple_of(tick.align.max(1)) {
-            return false;
-        }
-        let fps = u64::from(tick.fps.max(1));
-        let gop_ticks = (fps * u64::from(keyframe_sec.clamp(1, 10))).max(1);
-        let gop = tick.index / gop_ticks;
-        let scheduled = std::mem::replace(&mut state.last_gop, gop) != gop;
-        let now = std::mem::take(&mut state.now);
-        let recovery = state.recovery && {
-            let max_wait = RECOVERY_MAX_WAIT_SEC * fps;
-            let until_next = gop_ticks - tick.index % gop_ticks;
-            let last = state.last_key_tick;
-            until_next > max_wait && (last == NO_GOP || tick.index.saturating_sub(last) >= max_wait)
-        };
-        let keyframe = scheduled || now || recovery;
-        if keyframe {
-            state.recovery = false;
-            state.last_key_tick = tick.index;
-        }
-        state.decided = Some((tick.index, keyframe));
-        keyframe
-    }
-}
+pub use super::keyframe::{FrameTick, KeyframeClock, KeyframeNeed, KeyframeRequester};
 
 /// Lo que comparte el callback de VideoToolbox con el codificador.
 struct CallbackCtx {
@@ -800,4 +701,40 @@ fn keyframes_align_across_tracks_and_recovery_waits_for_the_next_gop() {
         if long.keyframe_at(FrameTick { index, fps: 30, align: 1 }) { keys.push(index); }
     }
     assert_eq!(keys, [0, 90, 300]);
+}
+
+#[cfg(test)]
+#[test]
+fn hevc_config_built_from_parameter_sets_matches_videotoolbox() {
+    // Windows arma el hvcC a partir del VPS, SPS y PPS que da Media
+    // Foundation; aquí se comprueba contra el que da VideoToolbox.
+    let pool = BufferPool::new(320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, ColorMatrix::Bt709).unwrap();
+    let cfg = VideoEncoderConfig {
+        width: 320, height: 180, fps: 30, bitrate_kbps: 800, keyframe_sec: 2,
+        kind: EncoderKind::HevcHardware, profile: H264Profile::High, rate_control: RateControl::Cbr,
+        real_time: true, quality: None,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let encoder = VideoEncoder::new(&cfg, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
+    assert!(encoder.encode(&pool.next().unwrap(), 0, 33));
+    drop(encoder);
+    let header = rx.into_iter().find(|p| p.header).expect("cabecera de secuencia");
+    // Cabecera de Enhanced RTMP: 1 byte de tipo y el FourCC «hvc1».
+    let vt = &header.data[5..];
+    let sets = super::annexb::hvcc_parameter_sets(vt);
+    assert_eq!(sets.len(), 3, "VPS, SPS y PPS");
+    let mut annexb = Vec::new();
+    for nal in &sets {
+        annexb.extend_from_slice(&[0, 0, 0, 1]);
+        annexb.extend_from_slice(nal);
+    }
+    let ours = super::annexb::to_hvcc(&annexb).config.expect("configuración");
+    // Perfil, compatibilidad, restricciones y nivel (bytes 1..13), croma y
+    // profundidad (16..19), capas temporales y longitud (21), y los conjuntos.
+    // temporalIdNested (bit 2 del 21) sale del SPS: VideoToolbox pone 0 por
+    // prudencia aunque con una sola capa el SPS lo exige a 1.
+    assert_eq!(ours[1..13], vt[1..13]);
+    assert_eq!(ours[16..19], vt[16..19]);
+    assert_eq!(ours[21] & 0x3b, vt[21] & 0x3b);
+    assert_eq!(super::annexb::hvcc_parameter_sets(&ours), sets);
 }

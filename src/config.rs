@@ -2,11 +2,28 @@
 
 use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 static NEXT_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Sustituye `dst` por `tmp` de una vez. En Windows, el antivirus, el
+/// indexador o una carpeta sincronizada pueden tener `dst` abierto un momento
+/// («acceso denegado»): se reintenta unas veces antes de rendirse.
+pub fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(tmp, dst) {
+            // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+            Err(e) if cfg!(windows) && attempt < 5 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+            }
+            result => return result,
+        }
+    }
+}
 
 pub fn next_save_seq() -> u64 {
     NEXT_SAVE_SEQ.fetch_add(1, Ordering::Relaxed)
@@ -263,14 +280,27 @@ pub enum EncoderKind {
 }
 
 impl EncoderKind {
+    #[cfg(target_os = "macos")]
     pub const ALL: [EncoderKind; 3] =
         [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
+    #[cfg(not(target_os = "macos"))]
+    pub const ALL: [EncoderKind; 3] = [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
 
+    #[cfg(target_os = "macos")]
     pub fn label(self) -> &'static str {
         match self {
             EncoderKind::H264Hardware => "Apple VT H.264 (hardware)",
             EncoderKind::H264Software => "Apple VT H.264 (software)",
             EncoderKind::HevcHardware => "Apple VT HEVC (hardware, Enhanced RTMP)",
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn label(self) -> &'static str {
+        match self {
+            EncoderKind::H264Hardware => "Media Foundation H.264 (GPU)",
+            EncoderKind::H264Software => "Media Foundation H.264 (software)",
+            EncoderKind::HevcHardware => "Media Foundation HEVC (GPU, Enhanced RTMP)",
         }
     }
 
@@ -399,11 +429,15 @@ pub struct VideoSettings {
     pub fps: u32,
     /// Limita sólo el preview a 30 fps, también en directo.
     pub eco_preview: bool,
+    /// Windows: tarjeta gráfica con la que componer y codificar (su nombre);
+    /// vacío, la que dé Windows. Se aplica al abrir la app.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub gpu: String,
 }
 
 impl Default for VideoSettings {
     fn default() -> Self {
-        Self { width: 1920, height: 1080, fps: 30, eco_preview: true }
+        Self { width: 1920, height: 1080, fps: 30, eco_preview: true, gpu: String::new() }
     }
 }
 
@@ -538,7 +572,7 @@ impl Default for OutputSettings {
             audio_bitrate_kbps: 160,
             record_dir,
             record_quality: RecordQuality::High,
-            record_codec: RecordCodec::Hevc,
+            record_codec: if cfg!(target_os = "macos") { RecordCodec::Hevc } else { RecordCodec::H264 },
             auto_reconnect: true,
             // ≈10 minutos de reintentos (ver `output::retry_delay`).
             max_reconnect_attempts: 60,
@@ -904,19 +938,40 @@ impl BrowserSource {
         if url.is_empty() {
             return None;
         }
+        // `~/` es la carpeta personal; en Windows sale `C:\Users\...`, que sigue
+        // como cualquier otra ruta con unidad.
+        let home;
+        let url = match url.strip_prefix("~/").or_else(|| url.strip_prefix("~\\")) {
+            Some(rest) => {
+                home = dirs::home_dir()?.join(rest).to_string_lossy().to_string();
+                home.as_str()
+            }
+            None => url,
+        };
         if url.starts_with('/') || url.starts_with('~') {
-            let path = if let Some(rest) = url.strip_prefix("~/") {
-                dirs::home_dir()?.join(rest).to_string_lossy().to_string()
-            } else {
-                url.to_string()
-            };
-            return Some(format!("file://{path}"));
+            return Some(format!("file://{url}"));
+        }
+        // Windows: `C:\overlay\index.html` o una carpeta de red (`\\equipo\...`).
+        let bytes = url.as_bytes();
+        let drive = bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+        if drive || url.starts_with("\\\\") {
+            let path = url.replace('\\', "/");
+            return Some(if drive { format!("file:///{path}") } else { format!("file:{path}") });
         }
         if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
             return Some(url.to_string());
         }
         Some(format!("https://{url}"))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn browser_urls_accept_windows_paths() {
+    let url = |u: &str| BrowserSource { url: u.into(), ..Default::default() }.resolved_url();
+    assert_eq!(url(r"C:\overlays\alertas.html").as_deref(), Some("file:///C:/overlays/alertas.html"));
+    assert_eq!(url(r"\\nas\overlays\a.html").as_deref(), Some("file://nas/overlays/a.html"));
+    assert_eq!(url("streamlabs.com/widget").as_deref(), Some("https://streamlabs.com/widget"));
 }
 
 /// Forma de la máscara de una fuente.
@@ -2037,6 +2092,7 @@ impl Config {
     /// Guarda sólo si ningún estado posterior (`seq` mayor) se ha guardado ya en la misma ruta.
     pub fn save_seq(&self, seq: u64) -> std::io::Result<()> {
         use std::io::Write;
+        #[cfg(unix)]
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // Un guardado de fondo y el de salir pueden coincidir: con el mismo
         // temporal, uno truncaría el que el otro está a punto de renombrar, o un
@@ -2053,16 +2109,17 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // En Windows, %APPDATA% ya sólo es accesible para el usuario.
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&tmp)?;
+        #[cfg(unix)]
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         file.write_all(&data)?;
         file.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
+        replace_file(&tmp, &path)?;
         latest.insert(path, seq);
         Ok(())
     }
@@ -2172,6 +2229,40 @@ impl Config {
                 source.vertical = Some(source.layout(Canvas::Main).mapped(main, vertical));
             }
         }
+    }
+
+    /// Las fuentes de ventana cuya ventana ya no existe (el identificador
+    /// cambia al reabrir la app capturada o reiniciar el equipo) pasan a la
+    /// ventana abierta con el mismo título; si no hay, a la única de la misma
+    /// app (lo que va tras el último « - » del título, como «Bloc de notas»).
+    /// `open`: (identificador, título) de las ventanas abiertas. Devuelve si
+    /// cambió alguna.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn relink_windows(&mut self, open: &[(u32, String)]) -> bool {
+        fn app(title: &str) -> Option<&str> {
+            title.rsplit_once(" - ").map(|(_, app)| app.trim()).filter(|a| !a.is_empty())
+        }
+        let mut changed = false;
+        for source in self.scenes.iter_mut().flat_map(|s| s.sources.iter_mut()) {
+            let SourceKind::Window { window_id, title } = &mut source.kind else { continue };
+            if title.is_empty() || open.iter().any(|(id, _)| id == window_id) {
+                continue;
+            }
+            let exact = open.iter().find(|(_, t)| t == title);
+            let same_app = || {
+                let wanted = app(title)?;
+                let mut matches = open.iter().filter(|(_, t)| app(t) == Some(wanted));
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
+            };
+            if let Some((id, found)) = exact.or_else(same_app) {
+                log::info!("Fuente de ventana «{title}» enlazada de nuevo con «{found}»");
+                *window_id = *id;
+                *title = found.clone();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Alguna escena tiene fuentes que sólo salen en Twitch.
@@ -2692,4 +2783,25 @@ mod countdown_tests {
         let loaded = Config::load();
         assert_eq!(loaded.scenes[0].name, "Nueva");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn window_sources_relink_by_title_or_app() {
+    let window = |id, title: &str| Source::new("V", SourceKind::Window { window_id: id, title: title.into() }, (800, 600));
+    let mut cfg = Config::default();
+    cfg.scenes[0].sources = vec![window(1, "Juego"), window(2, "notas.txt - Bloc de notas"), window(3, "Otra"), window(4, "Vivo")];
+    let open = vec![(10, "Juego".to_string()), (11, "otro.txt - Bloc de notas".to_string()), (4, "Vivo".to_string())];
+    assert!(cfg.relink_windows(&open));
+    let ids: Vec<u32> = cfg.scenes[0]
+        .sources
+        .iter()
+        .map(|s| match &s.kind {
+            SourceKind::Window { window_id, .. } => *window_id,
+            _ => 0,
+        })
+        .collect();
+    // Por título, por app (única), sin candidato y la que sigue abierta.
+    assert_eq!(ids, vec![10, 11, 3, 4]);
+    assert!(!cfg.relink_windows(&open));
 }

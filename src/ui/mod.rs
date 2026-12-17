@@ -154,6 +154,9 @@ const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
 /// Morado de Twitch.
 pub const TWITCH_PURPLE: u32 = 0x9146FF;
 
+/// Título de la ventana principal.
+pub const WINDOW_TITLE: &str = "Midulive";
+
 /// Icono de Lucide incluido en la app (`icons/<name>.svg`).
 pub fn lucide(name: &'static str) -> Icon {
     Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
@@ -281,38 +284,48 @@ fn apply_theme(cx: &mut App) {
     });
 }
 
+/// Atajo escrito para macOS (`cmd-…`) en el sistema actual: en Windows ⌘ es Ctrl.
+fn keys(mac: &'static str) -> &'static str {
+    #[cfg(windows)]
+    if mac.contains("cmd-") {
+        // Se llama una vez por atajo al arrancar: la cadena vive lo que la app.
+        return Box::leak(mac.replace("cmd-", "ctrl-").into_boxed_str());
+    }
+    mac
+}
+
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-shift-s", ToggleStream, None),
-        KeyBinding::new("cmd-shift-r", ToggleRecord, None),
-        KeyBinding::new("cmd-1", Scene1, None),
-        KeyBinding::new("cmd-2", Scene2, None),
-        KeyBinding::new("cmd-3", Scene3, None),
-        KeyBinding::new("cmd-4", Scene4, None),
-        KeyBinding::new("cmd-5", Scene5, None),
-        KeyBinding::new("cmd-6", Scene6, None),
-        KeyBinding::new("cmd-7", Scene7, None),
-        KeyBinding::new("cmd-8", Scene8, None),
-        KeyBinding::new("cmd-9", Scene9, None),
+        KeyBinding::new(keys("cmd-q"), Quit, None),
+        KeyBinding::new(keys("cmd-,"), OpenSettings, None),
+        KeyBinding::new(keys("cmd-shift-s"), ToggleStream, None),
+        KeyBinding::new(keys("cmd-shift-r"), ToggleRecord, None),
+        KeyBinding::new(keys("cmd-1"), Scene1, None),
+        KeyBinding::new(keys("cmd-2"), Scene2, None),
+        KeyBinding::new(keys("cmd-3"), Scene3, None),
+        KeyBinding::new(keys("cmd-4"), Scene4, None),
+        KeyBinding::new(keys("cmd-5"), Scene5, None),
+        KeyBinding::new(keys("cmd-6"), Scene6, None),
+        KeyBinding::new(keys("cmd-7"), Scene7, None),
+        KeyBinding::new(keys("cmd-8"), Scene8, None),
+        KeyBinding::new(keys("cmd-9"), Scene9, None),
         // En teclados donde «+» va con mayúsculas, ⌘= también agranda.
-        KeyBinding::new("cmd-+", ChatZoomIn, None),
-        KeyBinding::new("cmd-=", ChatZoomIn, None),
-        KeyBinding::new("cmd--", ChatZoomOut, None),
-        KeyBinding::new("backspace", DeleteSelected, Some("Midulive")),
-        KeyBinding::new("delete", DeleteSelected, Some("Midulive")),
-        KeyBinding::new("left", NudgeLeft, Some("Midulive")),
-        KeyBinding::new("right", NudgeRight, Some("Midulive")),
-        KeyBinding::new("up", NudgeUp, Some("Midulive")),
-        KeyBinding::new("down", NudgeDown, Some("Midulive")),
+        KeyBinding::new(keys("cmd-+"), ChatZoomIn, None),
+        KeyBinding::new(keys("cmd-="), ChatZoomIn, None),
+        KeyBinding::new(keys("cmd--"), ChatZoomOut, None),
+        KeyBinding::new(keys("backspace"), DeleteSelected, Some("Midulive")),
+        KeyBinding::new(keys("delete"), DeleteSelected, Some("Midulive")),
+        KeyBinding::new(keys("left"), NudgeLeft, Some("Midulive")),
+        KeyBinding::new(keys("right"), NudgeRight, Some("Midulive")),
+        KeyBinding::new(keys("up"), NudgeUp, Some("Midulive")),
+        KeyBinding::new(keys("down"), NudgeDown, Some("Midulive")),
         // En el contexto de la ventana principal: dentro de un campo de texto
         // ganan los atajos propios del campo (deshacer texto, copiar texto).
-        KeyBinding::new("cmd-z", Undo, Some("Midulive")),
-        KeyBinding::new("cmd-shift-z", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-y", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-c", CopyItem, Some("Midulive")),
-        KeyBinding::new("cmd-v", PasteItem, Some("Midulive")),
+        KeyBinding::new(keys("cmd-z"), Undo, Some("Midulive")),
+        KeyBinding::new(keys("cmd-shift-z"), Redo, Some("Midulive")),
+        KeyBinding::new(keys("cmd-y"), Redo, Some("Midulive")),
+        KeyBinding::new(keys("cmd-c"), CopyItem, Some("Midulive")),
+        KeyBinding::new(keys("cmd-v"), PasteItem, Some("Midulive")),
     ]);
 }
 
@@ -361,6 +374,9 @@ pub fn run() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1040.), px(640.))),
                     titlebar: Some(TitlebarOptions {
+                        // En macOS no se ve (barra transparente); en Windows lo usan la
+                        // barra de tareas, Alt+Tab y la segunda copia para encontrarla.
+                        title: Some(WINDOW_TITLE.into()),
                         // gpui-component coloca los semáforos para una barra de 34 px (y = 9);
                         // la nuestra es más alta, así que los bajamos para centrarlos.
                         traffic_light_position: Some(point(px(9.), px(9. + (main_view::TOP_HEIGHT - 34.) / 2.))),
@@ -372,7 +388,18 @@ pub fn run() {
                 |window, cx| cx.new(|cx| main_view::Shell::new(config, window, cx)),
             );
             if let Err(error) = opened {
-                eprintln!("{}", trf!("No se pudo abrir la ventana: {error:#}", "Could not open the window: {error:#}"));
+                let message = trf!("No se pudo abrir la ventana: {error:#}", "Could not open the window: {error:#}");
+                log::error!("{message}");
+                eprintln!("{message}");
+                // Windows: sin consola, un fallo así no se vería; se avisa con el registro.
+                #[cfg(windows)]
+                ::platform::process::error_dialog(
+                    "Midulive",
+                    &match crate::logging::path() {
+                        Some(log) => format!("{message}\n\n{}: {}", tr("Registro", "Log"), log.display()),
+                        None => message,
+                    },
+                );
                 cx.quit();
                 return;
             }

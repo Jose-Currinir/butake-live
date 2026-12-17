@@ -6,11 +6,37 @@ const BUILD_SETTINGS: [&str; 3] =
 fn main() {
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
 
-    // Incrusta Info.plist en el binario para que macOS muestre los diálogos de
-    // permisos (cámara, micrófono) también al ejecutar con `cargo run`, sin bundle.
-    let plist = root.join("resources/Info.plist");
-    println!("cargo:rerun-if-changed={}", plist.display());
-    println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        // Incrusta Info.plist en el binario para que macOS muestre los diálogos de
+        // permisos (cámara, micrófono) también al ejecutar con `cargo run`, sin bundle.
+        Ok("macos") => {
+            let plist = root.join("resources/Info.plist");
+            println!("cargo:rerun-if-changed={}", plist.display());
+            println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
+        }
+        // Icono y datos de versión del .exe. El manifiesto (DPI, controles
+        // comunes) lo incrusta GPUI (feature `windows-manifest`).
+        Ok("windows") => {
+            // La versión sale de Cargo.toml: se genera el .rc con ella en OUT_DIR.
+            let template = root.join("resources/windows/midulive.rc");
+            let icon = root.join("resources/windows/midulive.ico");
+            println!("cargo:rerun-if-changed={}", template.display());
+            println!("cargo:rerun-if-changed={}", icon.display());
+            let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+            let numbers: Vec<&str> = version.split(['.', '-']).take(3).collect();
+            let rc = std::fs::read_to_string(&template)
+                .expect("midulive.rc")
+                .replace("0,4,0,0", &format!("{},0", numbers.join(",")))
+                .replace("\"0.4.0\"", &format!("\"{version}\""));
+            // Junto al icono, para que la ruta relativa del .rc lo encuentre.
+            let dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+            std::fs::copy(&icon, dir.join("midulive.ico")).expect("copiar el icono");
+            let out = dir.join("midulive.rc");
+            std::fs::write(&out, rc).expect("escribir midulive.rc");
+            embed_resource::compile(&out, embed_resource::NONE).manifest_optional().expect("recursos de Windows");
+        }
+        _ => {}
+    }
 
     // Lo que ya viene en el entorno manda sobre `.env.local`. Si el archivo no
     // existe no se vigila (Cargo recompilaría siempre): tras crearlo, `touch build.rs`.

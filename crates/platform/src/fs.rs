@@ -24,6 +24,20 @@ pub fn swap(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 
+/// Bytes libres para el usuario en el volumen de `path`.
+pub fn free_space(path: &Path) -> Option<u64> {
+    let path = c_path(path).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `path` es una cadena C terminada en nulo y `stats` una estructura
+    // statvfs local que la llamada rellena.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: estructura de enteros: inicializada a cero y rellenada por el sistema.
+    let stats = unsafe { stats.assume_init() };
+    Some((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+}
+
 /// Si el usuario puede escribir en `path` (crear, renombrar o borrar dentro si
 /// es una carpeta).
 pub fn is_writable(path: &Path) -> bool {

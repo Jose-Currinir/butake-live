@@ -1,4 +1,5 @@
-//! Registro de la app: stderr y `~/Library/Logs/Midulive/midulive.log`.
+//! Registro de la app: stderr y `midulive.log` (macOS: `~/Library/Logs/Midulive`;
+//! Windows: `%LOCALAPPDATA%\Midulive\Logs`).
 //!
 //! Abierta desde el Finder, la app no tiene terminal: sin el archivo, una
 //! reconexión, un fallo del codificador o un pánico (que en release cierra la
@@ -61,7 +62,11 @@ fn log_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MIDULIVE_LOG_DIR") {
         return Some(PathBuf::from(dir));
     }
-    Some(dirs::home_dir()?.join("Library/Logs/Midulive"))
+    #[cfg(target_os = "macos")]
+    return Some(dirs::home_dir()?.join("Library/Logs/Midulive"));
+    // %LOCALAPPDATA%\Midulive\Logs
+    #[cfg(windows)]
+    return Some(dirs::data_local_dir()?.join("Midulive").join("Logs"));
 }
 
 /// Ruta del registro, si se pudo abrir.
@@ -170,6 +175,16 @@ fn install_panic_hook() {
             let backtrace = std::backtrace::Backtrace::force_capture();
             let _ = writeln!(file, "{backtrace}");
             let _ = file.sync_data();
+        }
+        // Windows: un pánico del hilo principal cierra la app sin consola ni
+        // aviso; se dice qué pasó y dónde está el registro.
+        #[cfg(windows)]
+        if std::thread::current().name() == Some("main") {
+            let log = path().map(|p| p.display().to_string()).unwrap_or_default();
+            platform::process::error_dialog(
+                "Midulive",
+                &format!("Midulive se cerró por un error inesperado.\n\n{info}\n\nRegistro: {log}"),
+            );
         }
         previous(info);
     }));

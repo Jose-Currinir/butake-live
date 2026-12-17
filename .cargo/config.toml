@@ -1,2 +1,10 @@
 [alias]
 fast = ["rustc", "--locked", "--bin", "midulive", "--", "-Clto=off"]
+
+# El runtime de C (vcruntime140.dll) va dentro del .exe: así arranca en un
+# Windows sin el redistribuible de Visual C++.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

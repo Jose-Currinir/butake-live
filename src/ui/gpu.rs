@@ -14,7 +14,10 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Window
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+#[cfg(target_os = "macos")]
 const BATTERY_SETTINGS: &str = "x-apple.systempreferences:com.apple.Battery-Settings.extension";
+#[cfg(not(target_os = "macos"))]
+const BATTERY_SETTINGS: &str = "ms-settings:batterysaver";
 
 fn color(level: Level, _cx: &App) -> Hsla {
     match level {
@@ -39,6 +42,7 @@ pub fn status_item(main: &Entity<MainView>, cx: &App) -> Stateful<Div> {
     let found = findings(s, m.config.output.encoder);
     let level = gpu::level(&found);
     let text = match (&s.gpu.renderer, s.gpu.utilization) {
+        (Renderer::Failed, _) if cfg!(windows) => tr("GPU: sin Direct3D", "GPU: no Direct3D").to_string(),
         (Renderer::Failed, _) => tr("GPU: sin Metal", "GPU: no Metal").to_string(),
         (_, Some(u)) => trf!("GPU {u:.0} %", "GPU {u:.0}%"),
         (_, None) => "GPU".to_string(),
@@ -150,7 +154,12 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
     };
     let (composition, composition_level) = match &s.gpu.renderer {
         Renderer::Metal { name, .. } => (format!("Metal · {name}"), Level::Ok),
+        Renderer::Direct3D { name } => (format!("Direct3D 11 · {name}"), Level::Ok),
         Renderer::Pending => (tr("Sin componer todavía", "Not compositing yet").into(), Level::Ok),
+        Renderer::Failed if cfg!(windows) => (
+            tr("Sin GPU: no se pudo crear el dispositivo Direct3D 11", "No GPU: could not create the Direct3D 11 device").into(),
+            Level::Bad,
+        ),
         Renderer::Failed => (tr("Sin GPU: no se pudo crear el dispositivo Metal", "No GPU: could not create the Metal device").into(), Level::Bad),
     };
     let encoder_rows: Vec<Div> = if s.encoders.is_empty() {
@@ -194,23 +203,37 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
         ))
         .children(encoder_rows)
         .child(row(tr("Uso de GPU", "GPU usage"), usage.0, usage.1))
-        .child(row(tr("Temperatura", "Temperature"), thermal.0.into(), Some(thermal.1)))
+        // Windows no da la temperatura: la fila no se muestra.
+        .when(cfg!(target_os = "macos"), |el| el.child(row(tr("Temperatura", "Temperature"), thermal.0.into(), Some(thermal.1))))
         .child(row(
-            tr("Bajo consumo", "Low Power Mode"),
+            if cfg!(windows) { tr("Ahorro de batería", "Battery saver") } else { tr("Bajo consumo", "Low Power Mode") },
             if s.gpu.low_power_mode { tr("Activado", "On").into() } else { tr("Desactivado", "Off").into() },
             Some(if s.gpu.low_power_mode { Level::Warn } else { Level::Ok }),
         ))
 }
 
 fn encoder_name(kind: EncoderKind, status: Option<&EncoderStatus>) -> String {
-    let base = match kind {
-        EncoderKind::H264Hardware => "VideoToolbox H.264",
-        EncoderKind::HevcHardware => "VideoToolbox HEVC",
-        EncoderKind::H264Software => tr("VideoToolbox H.264 por software (CPU)", "VideoToolbox H.264 software (CPU)"),
-    };
+    #[cfg(target_os = "macos")]
+    let (base, engine) = (
+        match kind {
+            EncoderKind::H264Hardware => "VideoToolbox H.264",
+            EncoderKind::HevcHardware => "VideoToolbox HEVC",
+            EncoderKind::H264Software => tr("VideoToolbox H.264 por software (CPU)", "VideoToolbox H.264 software (CPU)"),
+        },
+        "Media Engine",
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (base, engine) = (
+        match kind {
+            EncoderKind::H264Hardware => "Media Foundation H.264",
+            EncoderKind::HevcHardware => "Media Foundation HEVC",
+            EncoderKind::H264Software => tr("Media Foundation H.264 por software (CPU)", "Media Foundation H.264 software (CPU)"),
+        },
+        "GPU",
+    );
     match (kind, status.and_then(|s| s.hardware)) {
         (EncoderKind::H264Software, _) => base.into(),
-        (_, Some(true)) => format!("{base} · hardware (Media Engine)"),
+        (_, Some(true)) => format!("{base} · hardware ({engine})"),
         (_, Some(false)) => trf!("{base} · ¡en la CPU!", "{base} · on the CPU!"),
         (_, None) => format!("{base} · hardware"),
     }

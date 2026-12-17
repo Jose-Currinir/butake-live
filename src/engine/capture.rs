@@ -243,12 +243,23 @@ mod tests {
 
     #[test]
     fn presentation_uses_the_frame_due_at_the_shared_tick() {
-        use crate::engine::sys::{BufferPool, ColorMatrix};
-        use objc2_core_video::kCVPixelFormatType_32BGRA;
-        let pool = BufferPool::new(16, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
+        #[cfg(target_os = "macos")]
+        let frames = {
+            use crate::engine::sys::{BufferPool, ColorMatrix};
+            use objc2_core_video::kCVPixelFormatType_32BGRA;
+            let pool = BufferPool::new(16, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
+            std::array::from_fn::<_, 3, _>(|_| pool.next().unwrap())
+        };
+        // Windows: hace falta un dispositivo Direct3D (WARP basta, también en CI).
+        #[cfg(windows)]
+        let frames = {
+            use platform::cv::{BufferPool, Format};
+            let pool = BufferPool::new(16, 16, Format::Bgra);
+            let frames: [_; 3] = std::array::from_fn(|_| pool.get().expect("Direct3D 11"));
+            frames
+        };
         let slot = FrameSlot::default();
         let start = Instant::now() + Duration::from_secs(1);
-        let frames = std::array::from_fn::<_, 3, _>(|_| pool.next().unwrap());
         for (i, frame) in frames.iter().enumerate() {
             slot.schedule(start + Duration::from_millis(16 * i as u64), frame.clone());
         }

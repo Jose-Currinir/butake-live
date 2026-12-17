@@ -255,7 +255,7 @@ pub fn run(args: &[String]) -> i32 {
     engine.preview_seen();
     std::thread::sleep(Duration::from_millis(300));
     if chat_ms.is_some() && let Some(path) = arg_value(args, "--snapshot") {
-        save_png(engine.preview_frame(preview_canvas), &path.replace(".png", "-antes.png"));
+        save_png(&engine, preview_canvas, &path.replace(".png", "-antes.png"));
     }
     let path = match engine.start_record(&config) {
         Ok(path) => path,
@@ -311,7 +311,7 @@ pub fn run(args: &[String]) -> i32 {
                 println!("en transición: {}", engine.in_transition());
                 if let Some(path) = &snapshot {
                     let path = path.replace(".png", "-transicion.png");
-                    save_png(engine.preview_frame(preview_canvas), &path);
+                    save_png(&engine, preview_canvas, &path);
                 }
             } else {
                 engine.set_scene(&scene);
@@ -366,7 +366,7 @@ pub fn run(args: &[String]) -> i32 {
     let health = engine.frame_health(&config.scenes[0]);
     println!("estado de las fuentes: {health:?}");
     if let Some(path) = &snapshot {
-        save_png(engine.preview_frame(preview_canvas), path);
+        save_png(&engine, preview_canvas, path);
     }
     engine.stop_stream();
     engine.stop_record();
@@ -380,13 +380,36 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
-/// Guarda un frame (NV12 o BGRA) como PNG.
-fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
-    let Some(frame) = frame else {
+/// Guarda la imagen del preview de `canvas` como PNG.
+#[cfg(target_os = "macos")]
+fn save_png(engine: &Engine, canvas: crate::config::Canvas, path: &str) {
+    let Some(frame) = engine.preview_frame(canvas) else {
         eprintln!("sin frame para {path}");
         return;
     };
     match platform::ci::write_png(&frame, path) {
+        Ok(()) => println!("PNG {path}"),
+        Err(e) => eprintln!("no se pudo guardar {path}: {e}"),
+    }
+}
+
+/// Guarda la imagen del preview de `canvas` como PNG (la última que se
+/// compuso para la interfaz, en BGRA).
+#[cfg(windows)]
+fn save_png(engine: &Engine, canvas: crate::config::Canvas, path: &str) {
+    let Some(preview) = engine.preview_image(canvas) else {
+        eprintln!("sin frame para {path}");
+        return;
+    };
+    let mut rgba = preview.take_bgra();
+    if rgba.is_empty() {
+        eprintln!("sin frame para {path}");
+        return;
+    }
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    match image::save_buffer(path, &rgba, preview.width, preview.height, image::ExtendedColorType::Rgba8) {
         Ok(()) => println!("PNG {path}"),
         Err(e) => eprintln!("no se pudo guardar {path}: {e}"),
     }

@@ -4,6 +4,7 @@
 
 use crate::config::EncoderKind;
 use crate::i18n::tr;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,9 @@ pub enum Renderer {
     Pending,
     /// Compone en la GPU con este dispositivo.
     Metal { name: String, registry_id: u64 },
+    /// Compone con Direct3D 11 en este adaptador (Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Direct3D { name: String },
     /// No se pudo crear el dispositivo Metal o compilar los shaders.
     Failed,
 }
@@ -74,6 +78,11 @@ impl GpuSampler {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
+            #[cfg(windows)]
+            {
+                self.low_power_mode = platform::process::battery_saver();
+            }
+            #[cfg(target_os = "macos")]
             objc2::rc::autoreleasepool(|_| {
                 let info = NSProcessInfo::processInfo();
                 self.thermal = match info.thermalState() {
@@ -99,8 +108,16 @@ impl GpuSampler {
 
 /// «Device Utilization %» de las estadísticas del acelerador (IOAccelerator).
 /// Con varias GPU se queda con la del compositor; si no la encuentra, la más usada.
+#[cfg(target_os = "macos")]
 fn device_utilization(registry_id: Option<u64>) -> Option<f32> {
     platform::iokit::accelerator_utilization(registry_id)
+}
+
+/// Uso de la GPU con los contadores de rendimiento de Windows (el motor más
+/// ocupado, como el Administrador de tareas).
+#[cfg(windows)]
+fn device_utilization(_registry_id: Option<u64>) -> Option<f32> {
+    platform::gpu::utilization()
 }
 
 // ---------- Diagnóstico ----------
@@ -147,15 +164,29 @@ pub fn diagnose(
         out.push(Finding {
             level: Level::Bad,
             title: tr("La composición no tiene GPU", "Compositing has no GPU").into(),
-            why: tr(
-                "No se pudo crear el dispositivo Metal del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.",
-                "Could not create the compositor's Metal device: the scene is not composited and the preview, stream and recording get no picture.",
-            )
+            why: if cfg!(windows) {
+                tr(
+                    "No se pudo crear el dispositivo Direct3D 11 del compositor, o el controlador de la GPU se reinició: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen. Cierra y vuelve a abrir Midulive.",
+                    "Could not create the compositor's Direct3D 11 device, or the GPU driver restarted: the scene is not composited and the preview, stream and recording get no picture. Quit and reopen Midulive.",
+                )
+            } else {
+                tr(
+                    "No se pudo crear el dispositivo Metal del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.",
+                    "Could not create the compositor's Metal device: the scene is not composited and the preview, stream and recording get no picture.",
+                )
+            }
             .into(),
-            fix: tr(
-                "Reinicia Midulive y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).",
-                "Restart Midulive and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal).",
-            )
+            fix: if cfg!(windows) {
+                tr(
+                    "Reinicia Midulive y, si sigue igual, actualiza el controlador de la tarjeta gráfica. En una máquina virtual, activa la aceleración 3D.",
+                    "Restart Midulive and, if it persists, update the graphics driver. In a virtual machine, turn on 3D acceleration.",
+                )
+            } else {
+                tr(
+                    "Reinicia Midulive y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).",
+                    "Restart Midulive and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal).",
+                )
+            }
             .into(),
             action: None,
         });
@@ -231,16 +262,35 @@ pub fn diagnose(
     if gpu.low_power_mode {
         out.push(Finding {
             level: Level::Warn,
-            title: tr("Modo de bajo consumo activado", "Low Power Mode is on").into(),
-            why: tr(
-                "macOS limita el rendimiento de la GPU y la CPU para ahorrar batería.",
-                "macOS limits GPU and CPU performance to save battery.",
-            )
+            title: if cfg!(windows) {
+                tr("Ahorro de batería activado", "Battery saver is on")
+            } else {
+                tr("Modo de bajo consumo activado", "Low Power Mode is on")
+            }
             .into(),
-            fix: tr(
-                "Desactívalo en Ajustes del Sistema → Batería (o conecta el cargador si sólo se activa con batería).",
-                "Turn it off in System Settings → Battery (or plug in the charger if it only turns on while on battery).",
-            )
+            why: if cfg!(windows) {
+                tr(
+                    "Windows limita el rendimiento de la GPU y la CPU para ahorrar batería.",
+                    "Windows limits GPU and CPU performance to save battery.",
+                )
+            } else {
+                tr(
+                    "macOS limita el rendimiento de la GPU y la CPU para ahorrar batería.",
+                    "macOS limits GPU and CPU performance to save battery.",
+                )
+            }
+            .into(),
+            fix: if cfg!(windows) {
+                tr(
+                    "Desactívalo en Configuración → Sistema → Energía y batería (o conecta el cargador).",
+                    "Turn it off in Settings → System → Power & battery (or plug in the charger).",
+                )
+            } else {
+                tr(
+                    "Desactívalo en Ajustes del Sistema → Batería (o conecta el cargador si sólo se activa con batería).",
+                    "Turn it off in System Settings → Battery (or plug in the charger if it only turns on while on battery).",
+                )
+            }
             .into(),
             action: Some(Fix::OpenBatterySettings),
         });
@@ -332,8 +382,21 @@ mod tests {
 
     #[test]
     fn lee_el_uso_de_gpu() {
-        // En cualquier Mac con GPU hay un IOAccelerator con estadísticas.
-        let u = device_utilization(None).expect("uso de GPU");
-        assert!((0.0..=100.0).contains(&u));
+        // En cualquier Mac con GPU hay un IOAccelerator con estadísticas. En
+        // Windows la primera lectura del contador sólo sirve de referencia, y
+        // una máquina sin GPU (CI) puede no tenerlo.
+        #[cfg(windows)]
+        {
+            let _ = device_utilization(None);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if let Some(u) = device_utilization(None) {
+                assert!((0.0..=100.0).contains(&u));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let u = device_utilization(None).expect("uso de GPU");
+            assert!((0.0..=100.0).contains(&u));
+        }
     }
 }

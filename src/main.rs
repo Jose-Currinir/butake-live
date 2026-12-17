@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright © 2026 Miguel Ángel Durán (midudev). Additional terms under
 // section 7 of the license (attribution, trademarks): see NOTICE.md.
-//! Midulive: alternativa nativa a OBS para macOS. Todo el código `unsafe` (FFI con
+//! Midulive: alternativa nativa a OBS para macOS y Windows. Todo el código `unsafe` (FFI con
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
+// En Windows, sin consola en las versiones de release (sí en debug, para ver el registro).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// En Windows aún no se usan el recorte de fondo ni algunos módulos sólo de
+// macOS: compilan, pero nadie los llama (ver docs/WINDOWS.md).
+#![cfg_attr(windows, allow(dead_code))]
 
 #[macro_use]
 mod i18n;
@@ -30,15 +35,17 @@ fn main() {
     // modo (`cargo run`, terminal), el proceso se reemplaza a sí mismo con ella
     // (`exec`, mismo PID): cambiar el entorno en marcha no es seguro, porque los
     // frameworks del sistema ya han creado hilos que podrían leerlo a la vez.
+    #[cfg(target_os = "macos")]
     if std::env::var_os("Malloc").is_none() {
         relaunch_with_env("Malloc", "1");
     }
     logging::init();
     log::info!(
-        "Midulive {} · macOS {} · {}",
+        "Midulive {} · {} {} · {}",
         env!("CARGO_PKG_VERSION"),
-        platform::process::sysctl_string("kern.osproductversion").unwrap_or_default(),
-        platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
+        platform::system::os_name(),
+        platform::system::os_version(),
+        platform::system::cpu_name().unwrap_or_default(),
     );
     let args: Vec<String> = std::env::args().collect();
     if flag(&args, update::FINISH_FLAG) {
@@ -47,8 +54,20 @@ fn main() {
         std::process::exit(code);
     }
     if flag(&args, "--import-obs") {
+        // Windows: la app no tiene consola; el resultado va a la de quien la lanzó.
+        #[cfg(windows)]
+        platform::process::attach_parent_console();
         std::process::exit(obs_import::cli(&args));
     }
+    // Windows: la app no tiene consola; la prueba escribe en la de quien la lanzó.
+    #[cfg(windows)]
+    if flag(&args, "--selftest") {
+        platform::process::attach_parent_console();
+        let code = selftest::run(&args);
+        logging::flush();
+        std::process::exit(code);
+    }
+    #[cfg(target_os = "macos")]
     if flag(&args, "--selftest") {
         // La prueba corre en un hilo; el principal atiende el run loop como en la app real
         // (AVFoundation lo necesita para entregar muestras).
@@ -61,8 +80,24 @@ fn main() {
         objc2_core_foundation::CFRunLoop::run();
         return;
     }
+    // Windows: una sola copia abierta (cámara, puertos de inicio de sesión y
+    // config.json son de una). La segunda trae la primera al frente y se cierra.
+    #[cfg(windows)]
+    let _instance = match platform::process::single_instance(INSTANCE_MUTEX) {
+        Some(lock) => lock,
+        None => {
+            log::info!("Midulive ya está abierta: se trae al frente");
+            platform::process::focus_window(ui::WINDOW_TITLE);
+            logging::flush();
+            return;
+        }
+    };
     ui::run();
 }
+
+/// Nombre del candado de instancia única.
+#[cfg(windows)]
+pub const INSTANCE_MUTEX: &str = "Midulive.Instance";
 
 /// ¿Está la opción `name` entre los argumentos?
 fn flag(args: &[String], name: &str) -> bool {
@@ -74,6 +109,7 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+#[cfg(target_os = "macos")]
 /// Reemplaza el proceso por el mismo ejecutable, con los mismos argumentos y
 /// `key=value` en el entorno. Sólo vuelve si no se pudo (y se sigue sin ella).
 fn relaunch_with_env(key: &str, value: &str) {

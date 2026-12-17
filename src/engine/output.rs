@@ -762,7 +762,7 @@ mod tests {
 
     #[test]
     fn stop_drains_accepted_frames_on_a_healthy_destination() {
-        let (port, received) = crate::engine::core::fake_server();
+        let (port, received) = crate::engine::test_rtmp::fake_server();
         let mut dest = Destination::new(Platform::Custom);
         dest.server = format!("rtmp://127.0.0.1:{port}/live");
         dest.key = "local".into();
@@ -794,7 +794,7 @@ mod tests {
         for (platform, rate, asc, frame) in
             [(Platform::Custom, 48_000., [0x11, 0x90], 48), (Platform::Instagram, 44_100., [0x12, 0x10], 44)]
         {
-            let (port, received) = crate::engine::core::fake_server();
+            let (port, received) = crate::engine::test_rtmp::fake_server();
             let mut dest = Destination::new(platform);
             dest.server = format!("rtmp://127.0.0.1:{port}/live");
             dest.key = "local".into();

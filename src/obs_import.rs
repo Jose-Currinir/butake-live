@@ -73,6 +73,12 @@ impl Machine for System {
         if !Path::new(path).is_file() {
             return None;
         }
+        #[cfg(windows)]
+        return platform::av::Asset::open(path).video_size().map(|((w, h), turn)| {
+            let (w, h) = if turn { (h, w) } else { (w, h) };
+            (w as f32, h as f32)
+        });
+        #[cfg(target_os = "macos")]
         objc2::rc::autoreleasepool(|_| {
             let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
             // Vídeos grabados en vertical: la transformación gira 90°.
@@ -86,6 +92,15 @@ impl Machine for System {
     }
 }
 
+#[cfg(windows)]
+fn system_displays() -> Vec<ObsDisplay> {
+    platform::cg::active_displays()
+        .into_iter()
+        .map(|id| ObsDisplay { id, uuid: platform::cg::display_uuid(id), pixels: platform::cg::display_size(id).unwrap_or((0, 0)) })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
 fn system_displays() -> Vec<ObsDisplay> {
     use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
 
@@ -764,7 +779,11 @@ impl Importer<'_> {
                             adaptive_fps: false,
                             css: s["css"].as_str().map(str::to_string).unwrap_or_else(|| crate::config::BROWSER_DEFAULT_CSS.into()),
                         };
-                        self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) no se captura"));
+                        if cfg!(windows) {
+                            self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) entra con el audio del escritorio"));
+                        } else {
+                            self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) no se captura"));
+                        }
                         let opacity = self.opacity(source);
                         visual(SourceKind::Browser(browser), Some(page), (1.0, 1.0), opacity)
                     }
@@ -1124,12 +1143,33 @@ pub fn cli(args: &[String]) -> i32 {
 }
 
 /// ¿Hay otra instancia de Midulive (la app, no esta orden) en marcha?
+#[cfg(not(windows))]
 fn app_running() -> bool {
     let own = std::process::id().to_string();
     std::process::Command::new("pgrep")
         .args(["-x", "midulive"])
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).lines().any(|pid| pid.trim() != own))
+        .unwrap_or(false)
+}
+
+/// En Windows, con `tasklist` (CSV: "nombre","PID",…).
+#[cfg(windows)]
+fn app_running() -> bool {
+    let own = std::process::id().to_string();
+    use std::os::windows::process::CommandExt;
+    /// Sin ventana de consola que parpadee.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq midulive.exe", "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|line| line.split(',').nth(1))
+                .any(|pid| pid.trim_matches('"') != own)
+        })
         .unwrap_or(false)
 }
 

@@ -295,6 +295,13 @@ impl AudioInput {
         self.peak.take()
     }
 
+    /// Tiempo desde la última muestra (`None` si aún no llegó ninguna).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn idle_for(&self) -> Option<std::time::Duration> {
+        let last = self.last_push_ns.load(Ordering::Relaxed);
+        (last != 0).then(|| std::time::Duration::from_nanos(super::sys::now_ns().saturating_sub(last)))
+    }
+
     pub fn is_live(&self) -> bool {
         let last = self.last_push_ns.load(Ordering::Relaxed);
         last != 0 && super::sys::now_ns().saturating_sub(last) < 500_000_000
@@ -574,6 +581,9 @@ fn soft_clip(s: f32) -> f32 {
 
 pub use platform::aac::AacEncoder;
 
+/// Quién codifica el AAC, para los mensajes de error.
+const AAC_BACKEND: &str = if cfg!(windows) { "Media Foundation" } else { "AudioToolbox" };
+
 /// Codificador AAC-LC a `rate` Hz para bloques de `BLOCK_FRAMES` frames estéreo a 48 kHz.
 fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
     let bitrate = bitrate_kbps.clamp(64, 320) * 1000;
@@ -582,8 +592,9 @@ fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
         Err(status) => bail!(
             "{}",
             trf!(
-                "No se pudo crear el codificador AAC (AudioToolbox {status})",
-                "Could not create the AAC encoder (AudioToolbox {status})"
+                "No se pudo crear el codificador AAC ({} {status})",
+                "Could not create the AAC encoder ({} {status})",
+                AAC_BACKEND
             )
         ),
     }
@@ -882,9 +893,11 @@ mod tests {
         let (produced, avg_low) = encode_noise(96);
         assert!(produced >= 58, "sólo {produced} paquetes AAC");
         let (_, avg_high) = encode_noise(256);
-        // 96 kbps ≈ 256 bytes/paquete; 256 kbps ≈ 683 bytes/paquete.
+        // 96 kbps ≈ 256 bytes/paquete; 256 kbps ≈ 683 bytes/paquete. El AAC de
+        // Media Foundation no pasa de 192 kbps (≈ 512 bytes/paquete).
         assert!((180..330).contains(&avg_low), "96 kbps → {avg_low} bytes");
-        assert!((520..800).contains(&avg_high), "256 kbps → {avg_high} bytes");
+        let high = if cfg!(windows) { 400..620 } else { 520..800 };
+        assert!(high.contains(&avg_high), "256 kbps → {avg_high} bytes");
     }
 
     #[test]

@@ -1,0 +1,31 @@
+// Recursos del ejecutable de Windows. build.rs pone la versión de Cargo.toml
+// (donde dice 0.4.0) y la ruta del icono, y lo compila.
+#include <winver.h>
+
+1 ICON "midulive.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0,4,0,0
+PRODUCTVERSION 0,4,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Midulive"
+            VALUE "FileDescription", "Midulive"
+            VALUE "FileVersion", "0.4.0"
+            VALUE "InternalName", "midulive"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Miguel Angel Duran (midudev)"
+            VALUE "OriginalFilename", "midulive.exe"
+            VALUE "ProductName", "Midulive"
+            VALUE "ProductVersion", "0.4.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

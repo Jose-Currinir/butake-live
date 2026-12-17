@@ -18,10 +18,25 @@ use std::time::Duration;
 
 /// Repositorio de GitHub del que salen las versiones.
 pub const REPO: &str = "midudev/midulive";
+#[cfg(target_os = "macos")]
 const BUNDLE_ID: &str = "dev.midu.midulive";
 /// Equipo del certificado «Developer ID Application» que firma las versiones.
+#[cfg(target_os = "macos")]
 const TEAM_ID: &str = "P4DNBM9D8V";
+#[cfg(target_os = "macos")]
 const APP_NAME: &str = "Midulive.app";
+/// En Windows lo que se descarga y se deja listo es el instalador.
+#[cfg(windows)]
+const APP_NAME: &str = "Midulive-setup.exe";
+/// Lo que se publica en cada release para esta plataforma.
+#[cfg(target_os = "macos")]
+fn asset_name(version: &Version) -> String {
+    format!("Midulive-{version}-macos-arm64.zip")
+}
+#[cfg(windows)]
+fn asset_name(version: &Version) -> String {
+    format!("Midulive-{version}-windows-x64-setup.exe")
+}
 /// La app comprimida ocupa unos 10 MB: el límite sólo evita llenar la memoria.
 const MAX_DOWNLOAD: usize = 256 * 1024 * 1024;
 
@@ -143,12 +158,17 @@ fn newer_release(release: GitHubRelease, current: &Version) -> Result<Option<Rel
     if release.draft || release.prerelease || version <= *current {
         return Ok(None);
     }
-    let zip_name = format!("Midulive-{version}-macos-arm64.zip");
+    let zip_name = asset_name(&version);
     let asset = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
-    let missing = || anyhow!(trf!("La versión {version} no trae {zip_name}", "Version {version} has no {zip_name}"));
+    // Sin el paquete de esta plataforma (aún se está subiendo, o la versión no
+    // es para ella) no hay nada que instalar: no se ofrece, sin error.
+    let (Some(zip_url), Some(sha256_url)) = (asset(&zip_name), asset(&format!("{zip_name}.sha256"))) else {
+        log::info!("La versión {version} aún no trae {zip_name}: no se ofrece");
+        return Ok(None);
+    };
     Ok(Some(Release {
-        zip_url: asset(&zip_name).ok_or_else(missing)?,
-        sha256_url: asset(&format!("{zip_name}.sha256")).ok_or_else(missing)?,
+        zip_url,
+        sha256_url,
         notes: release.body.unwrap_or_default().trim().to_string(),
         page: release.html_url,
         version,
@@ -219,8 +239,18 @@ pub fn note_sections(notes: &str) -> Vec<(String, Vec<String>)> {
     sections
 }
 
+/// La carpeta donde está instalada la app (la del .exe, si la puso el
+/// instalador), o `None` si no se ejecuta desde una instalación (`cargo run`).
+#[cfg(windows)]
+pub fn running_app() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    dir.join("unins000.exe").is_file().then(|| dir.to_path_buf())
+}
+
 /// La app que está abierta (`…/Midulive.app`), o `None` si no se ejecuta desde un
 /// bundle (`cargo run`).
+#[cfg(target_os = "macos")]
 pub fn running_app() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let app = exe.parent()?.parent()?.parent()?;
@@ -251,8 +281,16 @@ pub fn install_blocker(app: Option<&Path>) -> Option<&'static str> {
     None
 }
 
-/// Carpeta donde se prepara la versión nueva: tiene que estar en el mismo
-/// volumen que la app para poder intercambiarlas de una vez.
+/// Carpeta donde se deja el instalador de la versión nueva.
+#[cfg(windows)]
+fn staging_dir(app: &Path) -> PathBuf {
+    match dirs::cache_dir() {
+        Some(cache) => cache.join("Midulive").join("Update"),
+        None => app.join(".update"),
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn staging_dir(app: &Path) -> PathBuf {
     use std::os::unix::fs::MetadataExt;
     let parent = app.parent().unwrap_or(Path::new("/"));
@@ -283,8 +321,22 @@ pub fn prepare(release: &Release, app: &Path, progress: &mut dyn FnMut(usize, Op
     let stage = staging_dir(app);
     clean(&stage);
     std::fs::create_dir_all(&stage)?;
+    #[cfg(windows)]
+    {
+        let setup = stage.join(APP_NAME);
+        std::fs::write(&setup, &zip)?;
+        verify(&setup, &release.version)?;
+        Ok(setup)
+    }
+    #[cfg(target_os = "macos")]
+    unpack(&zip, &stage, &release.version)
+}
+
+/// Descomprime la app de `zip` en `stage` y la comprueba.
+#[cfg(target_os = "macos")]
+fn unpack(zip: &[u8], stage: &Path, version: &Version) -> Result<PathBuf> {
     let zip_path = stage.join("Midulive.zip");
-    std::fs::write(&zip_path, &zip)?;
+    std::fs::write(&zip_path, zip)?;
     let unzipped = stage.join("app");
     run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip_path).arg(&unzipped))
         .context(tr("No se pudo descomprimir la versión nueva", "Could not unzip the new version"))?;
@@ -296,12 +348,29 @@ pub fn prepare(release: &Release, app: &Path, progress: &mut dyn FnMut(usize, Op
         tr("El zip no contiene sólo Midulive.app", "The zip doesn't contain only Midulive.app")
     );
     let new_app = unzipped.join(APP_NAME);
-    verify(&new_app, &release.version)?;
+    verify(&new_app, version)?;
     Ok(new_app)
+}
+
+/// Comprueba que el instalador es de Midulive `version` (su recurso de
+/// versión). Su integridad ya la dio el SHA-256 publicado en la release.
+#[cfg(windows)]
+fn verify(setup: &Path, version: &Version) -> Result<()> {
+    let found = ::platform::fs::file_version(setup)
+        .ok_or_else(|| anyhow!(tr("El instalador descargado no dice su versión", "The downloaded installer has no version")))?;
+    let expected = version.to_string();
+    let expected = expected.split('-').next().unwrap_or(&expected);
+    ensure!(
+        found == expected,
+        "{}",
+        trf!("El instalador descargado es de la versión {}, no la {version}", "The downloaded installer is version {}, not {version}", found)
+    );
+    Ok(())
 }
 
 /// Comprueba que `app` es Midulive `version`, firmada por nuestro equipo y
 /// notarizada por Apple.
+#[cfg(target_os = "macos")]
 fn verify(app: &Path, version: &Version) -> Result<()> {
     let plist = app.join("Contents/Info.plist");
     let found = output(Command::new("/usr/bin/plutil").args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"]).arg(plist))?;
@@ -334,6 +403,36 @@ const WAIT_FOR_EXIT: Duration = Duration::from_secs(120);
 /// No se cambia la app mientras está abierta: macOS compara su firma con lo que
 /// hay en disco y, si ya no coinciden, le quita los permisos (pantalla, cámara,
 /// micro) sin preguntar.
+///
+/// En Windows `new_app` es el instalador: se ejecuta en silencio sobre la
+/// carpeta de `app` cuando se cierra la app.
+#[cfg(windows)]
+pub fn install_when_closed(new_app: &Path, app: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    // El que espera y lanza el instalador no puede ejecutarse desde el .exe
+    // instalado: el instalador tiene que sustituirlo. Va una copia junto al
+    // instalador (se borra con esa carpeta al acabar).
+    let stage = new_app.parent().ok_or_else(|| anyhow!("{}", new_app.display()))?;
+    let exe = stage.join("midulive-updater.exe");
+    std::fs::copy(std::env::current_exe()?, &exe)
+        .context(tr("No se pudo preparar la instalación", "Could not prepare the installation"))?;
+    Command::new(exe)
+        .arg(FINISH_FLAG)
+        .arg(std::process::id().to_string())
+        .arg(new_app)
+        .arg(app)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .context(tr("No se pudo programar la instalación", "Could not schedule the installation"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 pub fn install_when_closed(new_app: &Path, app: &Path) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe()?;
@@ -379,12 +478,8 @@ pub fn finish(args: &[String]) -> i32 {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    match ::platform::fs::swap(new_app, app) {
-        Ok(()) => {
-            log::info!("Versión nueva instalada en {}", app.display());
-            // Que Finder y el Dock vean la versión nueva aunque la carpeta conserve su fecha.
-            let _ = Command::new("/usr/bin/touch").arg(app).status();
-        }
+    match install(new_app, app) {
+        Ok(()) => log::info!("Versión nueva instalada en {}", app.display()),
         Err(error) => {
             log::error!("No se pudo reemplazar {}: {error}", app.display());
             if let Some(marker) = failure_marker() {
@@ -392,8 +487,53 @@ pub fn finish(args: &[String]) -> i32 {
             }
         }
     }
-    // Tras el intercambio, en la carpeta de la actualización queda la versión anterior.
+    // Tras el intercambio, en la carpeta de la actualización queda la versión
+    // anterior (en Windows, el instalador ya usado).
     clean(&stage);
+    reopen(app)
+}
+
+/// Pone la versión nueva en el sitio de `app`, de una vez.
+#[cfg(target_os = "macos")]
+fn install(new_app: &Path, app: &Path) -> Result<()> {
+    ::platform::fs::swap(new_app, app)?;
+    // Que Finder y el Dock vean la versión nueva aunque la carpeta conserve su fecha.
+    let _ = Command::new("/usr/bin/touch").arg(app).status();
+    Ok(())
+}
+
+/// Ejecuta el instalador sin ventanas sobre la carpeta de `app` y espera a
+/// que acabe. Inno Setup conserva lo que haya fuera de sus archivos.
+#[cfg(windows)]
+fn install(setup: &Path, app: &Path) -> Result<()> {
+    let mut dir = std::ffi::OsString::from("/DIR=");
+    dir.push(app);
+    let status = Command::new(setup)
+        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCANCEL", "/SP-"])
+        .arg(dir)
+        .stdin(Stdio::null())
+        .status()
+        .context(tr("No se pudo abrir el instalador", "Could not run the installer"))?;
+    ensure!(status.success(), "{}", trf!("El instalador acabó con {}", "The installer ended with {}", status));
+    Ok(())
+}
+
+/// Abre la app (la nueva o, si falló, la de antes).
+#[cfg(windows)]
+fn reopen(app: &Path) -> i32 {
+    // El proceso hereda el entorno: el mismo perfil y la misma carpeta de registro.
+    match Command::new(app.join("midulive.exe")).current_dir(app).spawn() {
+        Ok(_) => 0,
+        Err(error) => {
+            log::error!("No se pudo abrir {}: {error}", app.display());
+            1
+        }
+    }
+}
+
+/// Abre la app (la nueva o, si falló, la de antes).
+#[cfg(target_os = "macos")]
+fn reopen(app: &Path) -> i32 {
     // La app se vuelve a abrir con el mismo perfil y la misma carpeta de registro.
     let mut open = Command::new("/usr/bin/open");
     for key in ["MIDULIVE_CONFIG_DIR", "MIDULIVE_LOG_DIR"] {
@@ -494,15 +634,20 @@ mod tests {
 
     #[test]
     fn picks_newer_releases_with_their_zip() {
-        let zip = ["Midulive-0.4.0-macos-arm64.zip", "Midulive-0.4.0-macos-arm64.zip.sha256"];
+        // Cada plataforma busca lo suyo: el zip de macOS o el instalador de Windows.
+        let name = asset_name(&v("0.4.0"));
+        assert!(name.ends_with(if cfg!(windows) { "-windows-x64-setup.exe" } else { "-macos-arm64.zip" }));
+        let checksum = format!("{name}.sha256");
+        let other = if cfg!(windows) { "Midulive-0.4.0-macos-arm64.zip" } else { "Midulive-0.4.0-windows-x64-setup.exe" };
+        let zip = [name.as_str(), checksum.as_str(), other];
         let release = newer_release(github("v0.4.0", &zip), &v("0.3.0")).unwrap().unwrap();
         assert_eq!(release.version, v("0.4.0"));
-        assert_eq!(release.zip_url, "https://example.com/Midulive-0.4.0-macos-arm64.zip");
-        assert_eq!(release.sha256_url, "https://example.com/Midulive-0.4.0-macos-arm64.zip.sha256");
+        assert_eq!(release.zip_url, format!("https://example.com/{name}"));
+        assert_eq!(release.sha256_url, format!("https://example.com/{checksum}"));
         assert_eq!(release.notes, "## New\n\n- something");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.4.0")).unwrap().is_none(), "la misma");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.5.0")).unwrap().is_none(), "una anterior");
-        assert!(newer_release(github("v0.4.0", &zip[..1]), &v("0.3.0")).is_err(), "sin su SHA-256");
+        assert!(newer_release(github("v0.4.0", &zip[..1]), &v("0.3.0")).unwrap().is_none(), "sin su SHA-256 no se ofrece");
         let mut pre = github("v0.4.0", &zip);
         pre.prerelease = true;
         assert!(newer_release(pre, &v("0.3.0")).unwrap().is_none(), "las betas no se ofrecen");
@@ -510,11 +655,15 @@ mod tests {
 
     #[test]
     fn parses_the_github_answer() {
-        let json = r#"{"tag_name":"v0.3.0","html_url":"https://github.com/midudev/midulive/releases/tag/v0.3.0",
+        // El paquete de esta plataforma (zip en macOS, instalador en Windows).
+        let asset = asset_name(&v("0.3.0"));
+        let json = format!(
+            r#"{{"tag_name":"v0.3.0","html_url":"https://github.com/midudev/midulive/releases/tag/v0.3.0",
             "draft":false,"prerelease":false,"body":null,"assets":[
-            {"name":"Midulive-0.3.0-macos-arm64.zip","browser_download_url":"https://x/z"},
-            {"name":"Midulive-0.3.0-macos-arm64.zip.sha256","browser_download_url":"https://x/s"}]}"#;
-        let release: GitHubRelease = serde_json::from_str(json).unwrap();
+            {{"name":"{asset}","browser_download_url":"https://x/z"}},
+            {{"name":"{asset}.sha256","browser_download_url":"https://x/s"}}]}}"#
+        );
+        let release: GitHubRelease = serde_json::from_str(&json).unwrap();
         assert_eq!(newer_release(release, &v("0.2.0")).unwrap().unwrap().notes, "");
     }
 
