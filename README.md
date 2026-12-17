@@ -62,6 +62,8 @@ Más detalles en [docs/WINDOWS.md](docs/WINDOWS.md).
 
 ### Credenciales de Twitch, YouTube y Kick
 
+> Para que un agente de IA (Claude, Codex, Antigravity…) instale la app y conecte todas las plataformas por ti, dale [docs/AGENTE-INSTALAR-Y-CONECTAR.md](docs/AGENTE-INSTALAR-Y-CONECTAR.md).
+
 Iniciar sesión con Twitch, YouTube o Kick necesita apps OAuth propias. Lo más sencillo es pegarlas en la app, en **Ajustes → Cuentas y seguridad**. Ahí también se comprueba que funcionan (botón «Probar» para el cliente y «Verificar sesión» para la cuenta) y se dan de baja: «Quitar» cierra y revoca la sesión, y «Borrar todas las credenciales» no deja ningún secreto en el equipo.
 
 - **Twitch**: aplicación de [dev.twitch.tv/console](https://dev.twitch.tv/console/apps) de tipo «Público», con la URL de redirección `http://localhost`. Solo hace falta el Client ID.
