@@ -500,11 +500,34 @@ struct PublicationClock {
     retry_keyframe: [bool; 256],
     audio_started: bool,
     last_media_ms: u32,
+    /// Audio que llega mientras se espera el keyframe que abre el tramo. El
+    /// vídeo tarda más en codificarse que el audio: sin guardarlo, el tramo
+    /// empezaría con un silencio tan largo como esa latencia.
+    held_audio: VecDeque<MediaPacket>,
 }
+
+/// Audio guardado como máximo mientras se espera el keyframe (unos 3 s de AAC).
+const HELD_AUDIO_MAX: usize = 144;
 
 impl PublicationClock {
     fn new() -> Self {
-        Self { base_ms: None, segment_start: None, waiting_for_video: true, video_started: [false; 256], retry_keyframe: [false; 256], audio_started: false, last_media_ms: 0 }
+        Self {
+            base_ms: None,
+            segment_start: None,
+            waiting_for_video: true,
+            video_started: [false; 256],
+            retry_keyframe: [false; 256],
+            audio_started: false,
+            last_media_ms: 0,
+            held_audio: VecDeque::new(),
+        }
+    }
+
+    /// Tras el keyframe que abre el tramo, el audio guardado que le corresponde
+    /// (desde su instante), ya con el reloj de la publicación.
+    fn release_held_audio(&mut self) -> Vec<MediaPacket> {
+        let held = std::mem::take(&mut self.held_audio);
+        held.into_iter().filter_map(|mut pkt| self.prepare(&mut pkt).then_some(pkt)).collect()
     }
 
     fn resync(&mut self, cutoff_ms: u32) {
@@ -513,6 +536,7 @@ impl PublicationClock {
         self.video_started.fill(false);
         self.retry_keyframe.fill(true);
         self.audio_started = false;
+        self.held_audio.clear();
     }
 
     /// El primer keyframe solicitado puede pertenecer a un tick de vídeo que ya
@@ -544,7 +568,15 @@ impl PublicationClock {
                 return false;
             }
             if self.waiting_for_video {
-                if pkt.kind != PacketKind::Video { return false; }
+                if pkt.kind != PacketKind::Video {
+                    if pkt.kind == PacketKind::Audio {
+                        if self.held_audio.len() == HELD_AUDIO_MAX {
+                            self.held_audio.pop_front();
+                        }
+                        self.held_audio.push_back(pkt.clone());
+                    }
+                    return false;
+                }
                 self.segment_start = Some(pkt.ts_ms);
                 self.waiting_for_video = false;
             }
@@ -687,7 +719,12 @@ impl Worker {
                             if pkt.kind == PacketKind::Video && !pkt.header {
                                 video_bytes += pkt.data.len() as u64;
                             }
-                            if client.queue_media(&pkt) >= 32 * 1024 {
+                            let mut pending = client.queue_media(&pkt);
+                            // El keyframe que abre el tramo trae detrás su audio.
+                            for audio in clock.release_held_audio() {
+                                pending = client.queue_media(&audio);
+                            }
+                            if pending >= 32 * 1024 {
                                 break;
                             }
                         } else if clock.needs_new_keyframe(&pkt) {
@@ -872,6 +909,44 @@ mod tests {
                 assert_eq!((video.ts_ms, audio.ts_ms), (elapsed, elapsed + 7));
             }
         }
+    }
+
+    #[test]
+    fn audio_waiting_for_the_keyframe_follows_it_without_a_gap() {
+        use crate::engine::flv::{audio_frame, video_frame};
+        let mut clock = PublicationClock::new();
+        assert!(clock.prepare(&mut video_frame(&[], true, 1000, 0, false)));
+        assert!(clock.release_held_audio().is_empty());
+        clock.resync(2000);
+        // El audio llega antes que el keyframe, que tarda más en codificarse.
+        assert!(!clock.prepare(&mut audio_frame(&[], 1990)), "anterior al corte: se descarta");
+        for ts in [2005, 2026, 2047, 2069] {
+            assert!(!clock.prepare(&mut audio_frame(&[], ts)));
+        }
+        let mut key = video_frame(&[], true, 2033, 0, false);
+        assert!(clock.prepare(&mut key));
+        assert_eq!(key.ts_ms, 1033);
+        let released: Vec<u32> = clock.release_held_audio().iter().map(|p| p.ts_ms).collect();
+        assert_eq!(released, [1047, 1069], "sólo el audio desde el keyframe, en orden");
+        assert!(clock.release_held_audio().is_empty(), "se entrega una sola vez");
+        let mut next = audio_frame(&[], 2090);
+        assert!(clock.prepare(&mut next));
+        assert_eq!(next.ts_ms, 1090);
+    }
+
+    #[test]
+    fn held_audio_is_bounded_and_cleared_by_a_resync() {
+        use crate::engine::flv::{audio_frame, video_frame};
+        let mut clock = PublicationClock::new();
+        for i in 0..HELD_AUDIO_MAX as u32 + 10 {
+            assert!(!clock.prepare(&mut audio_frame(&[], 100 + i)));
+        }
+        assert_eq!(clock.held_audio.len(), HELD_AUDIO_MAX);
+        assert_eq!(clock.held_audio.front().map(|p| p.ts_ms), Some(110), "se quedan los más recientes");
+        clock.resync(5000);
+        assert!(clock.held_audio.is_empty());
+        assert!(clock.prepare(&mut video_frame(&[], true, 5000, 0, false)));
+        assert!(clock.release_held_audio().is_empty());
     }
 
     fn output_with_one_slot() -> (Broadcaster, Arc<DestStatus>, Receiver<Msg>) {
