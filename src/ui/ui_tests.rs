@@ -768,7 +768,12 @@ fn resync_button_realigns_a_running_broadcast_twice(cx: &mut TestAppContext) {
                     key = Some(msg.timestamp);
                 }
             } else if msg.type_id == 8 && msg.payload[1] == 1 && let Some(ts) = key {
-                assert!(msg.timestamp >= ts && msg.timestamp - ts < 150);
+                assert!(
+                    msg.timestamp >= ts && msg.timestamp - ts < 150,
+                    "el audio retoma {} ms tras el keyframe (en {} ms)",
+                    msg.timestamp as i64 - ts as i64,
+                    ts,
+                );
                 before = msg.timestamp;
                 break;
             }
