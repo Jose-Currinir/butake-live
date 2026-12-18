@@ -3728,21 +3728,14 @@ impl Dock {
             .child(channel(
                 "mute-system",
                 tr("Audio del sistema", "System audio"),
-                // No hay dispositivo que elegir: se captura la mezcla de todo el Mac.
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(if cfg!(windows) {
-                        tr(
-                            "Todo lo que suena en el equipo (excepto Midulive)",
-                            "Everything playing on this PC (except Midulive)",
-                        )
-                    } else {
-                        tr(
-                            "Todo lo que suena en el Mac (excepto Midulive)",
-                            "Everything playing on the Mac (except Midulive)",
-                        )
+                    .child(match audio.system_app.as_deref() {
+                        Some(path) => path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
+                        None if cfg!(windows) => tr("Todo el equipo", "Entire PC").to_owned(),
+                        None => tr("Todo lo que suena en el Mac (excepto Midulive)", "Everything playing on the Mac (except Midulive)").to_owned(),
                     })
                     .into_any_element(),
                 audio.system_enabled,

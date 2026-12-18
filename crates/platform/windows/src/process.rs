@@ -109,6 +109,10 @@ pub fn activate_other_instance() -> bool {
 
 /// Lower-case file name of the executable of process `pid`.
 fn image_file_name(pid: u32) -> Option<std::ffi::OsString> {
+    image_path(pid)?.file_name().map(|n| n.to_ascii_lowercase())
+}
+
+pub(crate) fn image_path(pid: u32) -> Option<std::path::PathBuf> {
     // SAFETY: limited query access; the handle is closed below.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buffer = [0u16; 1024];
@@ -117,8 +121,37 @@ fn image_file_name(pid: u32) -> Option<std::ffi::OsString> {
     let read = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len) };
     let _ = unsafe { CloseHandle(process) };
     read.ok()?;
-    let path = std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]));
-    path.file_name().map(|n| n.to_ascii_lowercase())
+    Some(std::path::PathBuf::from(String::from_utf16(&buffer[..len as usize]).ok()?))
+}
+
+/// Persist the executable path, never a process ID (Windows reuses them).
+/// Group windows belonging to the same program under its first process.
+pub fn audio_apps() -> std::collections::BTreeMap<String, u32> {
+    unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: EnumWindows calls this synchronously with our live PID set.
+        let ids = unsafe { &mut *(param.0 as *mut std::collections::BTreeSet<u32>) };
+        let mut pid = 0;
+        // SAFETY: HWND is provided by Windows and pid is a live out parameter.
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+        }
+        if pid != 0 && pid != std::process::id() {
+            ids.insert(pid);
+        }
+        true.into()
+    }
+    let mut ids = std::collections::BTreeSet::<u32>::new();
+    // SAFETY: ids outlives the enumeration and is only accessed in visit.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(std::ptr::addr_of_mut!(ids) as isize)) };
+    let mut apps = std::collections::BTreeMap::new();
+    for pid in ids {
+        if let Some(path) = image_path(pid).and_then(|p| p.into_os_string().into_string().ok()) {
+            apps.entry(path).or_insert(pid);
+        }
+    }
+    apps
 }
 
 /// Sends the output of a GUI build (no console of its own) to the console of

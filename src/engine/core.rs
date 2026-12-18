@@ -416,7 +416,7 @@ struct Inner {
 #[derive(Default)]
 struct AudioSessions {
     mic: Option<(Option<String>, Arc<dyn Any + Send + Sync>)>,
-    system: Option<Arc<dyn Any + Send + Sync>>,
+    system: Option<(Option<String>, Arc<dyn Any + Send + Sync>)>,
 }
 
 #[derive(Clone)]
@@ -846,13 +846,19 @@ impl Engine {
             }
         }
         // Audio del sistema
-        if audio.system_enabled != sessions.system.is_some() {
-            if let Some(old) = sessions.system.take() {
+        let want = audio.system_enabled.then_some(&audio.system_app);
+        if want != sessions.system.as_ref().map(|(app, _)| app) {
+            if let Some((_, old)) = sessions.system.take() {
+                // On Windows, stop the previous writer before clearing the mix.
+                #[cfg(windows)]
+                drop(old);
+                #[cfg(target_os = "macos")]
                 platform::process::spawn_detached("midulive-close-capture", move || drop(old));
             }
             mixer.system.clear();
-            if audio.system_enabled {
-                sessions.system = super::start_system_audio(mixer.system.clone());
+            if let Some(app) = want {
+                sessions.system = super::start_system_audio(mixer.system.clone(), app.clone())
+                    .map(|capture| (app.clone(), capture));
             }
         }
     }

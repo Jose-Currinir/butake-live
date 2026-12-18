@@ -1310,18 +1310,37 @@ impl SettingsView {
             ))
             .child(group(
                 if cfg!(windows) { tr("Sonido del equipo", "PC sound") } else { tr("Sonido del Mac", "Mac sound") },
-                [row(
+                [
+                    #[cfg(windows)]
+                    {
+                        let apps = ::platform::process::audio_apps();
+                        let mut choices = vec![(tr("Todo el equipo", "Entire PC").to_owned(), None)];
+                        for (path, pid) in &apps {
+                            let name = std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+                            choices.push((format!("{name} ({pid})"), Some(path.clone())));
+                        }
+                        if let Some(path) = &audio.system_app && !apps.contains_key(path) {
+                            let name = std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+                            choices.push((trf!("{name} (sin conectar)", "{name} (disconnected)"), Some(path.clone())));
+                        }
+                        row(
+                            tr("Capturar sonido de", "Capture audio from"),
+                            Some(tr("Una aplicación y sus procesos secundarios. Si no está disponible, se mantiene el silencio.",
+                                    "One app and its child processes. If unavailable, capture stays silent.")),
+                            choice("system-audio-app", main, choices, audio.system_app.clone(), false, |m, app, cx| {
+                                m.config.audio.system_app = app;
+                                m.audio_changed(cx);
+                            }),
+                            cx,
+                        )
+                    },
+                    row(
                     tr("Audio del sistema", "System audio"),
                     Some(if cfg!(windows) {
-                        tr(
-                            "Captura lo que suena en el equipo. El audio de Midulive se excluye.",
-                            "Captures what plays on this PC. Midulive's own audio is left out.",
-                        )
+                        tr("La captura por aplicación requiere Windows 11 o una versión compatible de Windows 10.",
+                           "App capture requires Windows 11 or a supported Windows 10 build.")
                     } else {
-                        tr(
-                            "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye.",
-                            "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out.",
-                        )
+                        tr("Captura el audio del Mac excepto Midulive.", "Captures Mac audio except Midulive.")
                     }),
                     Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.audio.system_enabled = *on;

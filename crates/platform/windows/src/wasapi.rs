@@ -27,7 +27,6 @@ use windows::Win32::System::Com::{
     STGM_READ,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{Error, HRESULT, IUnknown, Interface, PCWSTR, Ref, Result, implement};
 
@@ -118,7 +117,7 @@ impl Stream {
     /// Opens everything the system plays except this process.
     pub fn system() -> Result<Self> {
         join_mta();
-        match process_loopback() {
+        match process_loopback(None) {
             Ok(client) => Self::start(
                 client,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
@@ -139,6 +138,19 @@ impl Stream {
                 )
             }
         }
+    }
+
+    /// Never fall back to the desktop when an application was selected.
+    pub fn application(path: &str) -> Result<(Self, u32)> {
+        join_mta();
+        let missing = || Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+        let pid = crate::process::audio_apps().get(path).copied().ok_or_else(missing)?;
+        let client = process_loopback(Some(pid))?;
+        if crate::process::image_path(pid).as_deref() != Some(std::path::Path::new(path)) {
+            return Err(missing());
+        }
+        let stream = Self::start(client, AUDCLNT_STREAMFLAGS_LOOPBACK, None, SYSTEM_ID.into(), false)?;
+        Ok((stream, pid))
     }
 
     fn start(
@@ -335,15 +347,19 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activation_Impl {
     }
 }
 
-/// An audio client over everything the system plays except this process tree.
-fn process_loopback() -> Result<IAudioClient> {
+fn loopback_target(pid: Option<u32>) -> AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+    use windows::Win32::Media::Audio::PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE as INCLUDE;
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+        TargetProcessId: pid.unwrap_or_else(std::process::id),
+        ProcessLoopbackMode: if pid.is_some() { INCLUDE } else { PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE },
+    }
+}
+
+fn process_loopback(pid: Option<u32>) -> Result<IAudioClient> {
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                TargetProcessId: unsafe { GetCurrentProcessId() },
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-            },
+            ProcessLoopbackParams: loopback_target(pid),
         },
     };
     // `PROPVARIANT` clears itself on drop, which would free `params` (on the
@@ -395,6 +411,17 @@ mod tests {
         );
         assert!(microphone_connected(&default.id));
         assert!(!default.name.is_empty());
+    }
+
+    #[test]
+    fn application_audio_never_falls_back_to_desktop() {
+        let app = loopback_target(Some(42));
+        assert_eq!(app.TargetProcessId, 42);
+        assert_eq!(app.ProcessLoopbackMode, windows::Win32::Media::Audio::PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE);
+        let desktop = loopback_target(None);
+        assert_eq!(desktop.TargetProcessId, std::process::id());
+        assert_eq!(desktop.ProcessLoopbackMode, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE);
+        assert!(Stream::application("").is_err());
     }
 
     #[test]

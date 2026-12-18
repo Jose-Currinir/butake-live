@@ -72,7 +72,11 @@ pub fn start_mic(device: Option<&str>, input: Arc<AudioInput>) -> Option<Arc<dyn
     Some(Arc::new(devices::AvCapture::microphone(device, input)))
 }
 
-pub fn start_system_audio(input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
+pub fn start_system_audio(input: Arc<AudioInput>, app: Option<String>) -> Option<Arc<dyn Any + Send + Sync>> {
     let video = VideoSettings::default();
-    Some(Arc::new(devices::ScreenCapture::start(devices::ScreenTarget::SystemAudio, None, Some(input), &video, None)))
+    #[cfg(windows)]
+    let target = devices::ScreenTarget::SystemAudio(app);
+    #[cfg(target_os = "macos")]
+    let target = if app.is_none() { devices::ScreenTarget::SystemAudio } else { return None };
+    Some(Arc::new(devices::ScreenCapture::start(target, None, Some(input), &video, None)))
 }

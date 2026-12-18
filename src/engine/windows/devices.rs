@@ -131,11 +131,12 @@ pub enum ScreenTarget {
     },
     Window(u32),
     /// System audio only.
-    SystemAudio,
+    SystemAudio(Option<String>),
 }
 
 /// Captures on its own thread until dropped.
 pub struct ScreenCapture {
+    audio_gate: Arc<Mutex<()>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -148,11 +149,17 @@ impl ScreenCapture {
         active: Option<Arc<AtomicBool>>,
     ) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
+        let audio_gate = Arc::new(Mutex::new(()));
         if let Some(input) = audio {
+            let gate = audio_gate.clone();
+            let app = match &target {
+                ScreenTarget::SystemAudio(app) => app.clone(),
+                _ => None,
+            };
             let flag = cancelled.clone();
             let spawned = std::thread::Builder::new()
                 .name("midulive-system-audio".into())
-                .spawn(move || run_system_audio(input, flag));
+                .spawn(move || run_system_audio(input, flag, app, gate));
             if let Err(e) = spawned {
                 log::error!("Could not start the system audio thread: {e}");
             }
@@ -160,7 +167,7 @@ impl ScreenCapture {
         let (cursor, target) = match target {
             ScreenTarget::Display { display, cursor } => (cursor, Some(Wanted::Display(display))),
             ScreenTarget::Window(id) => (false, Some(Wanted::Window(id))),
-            ScreenTarget::SystemAudio => (false, None),
+            ScreenTarget::SystemAudio(_) => (false, None),
         };
         if let (Some(slot), Some(target)) = (slot, target) {
             let frame_interval = Duration::from_secs_f64(1.0 / video.fps.max(1) as f64);
@@ -172,12 +179,13 @@ impl ScreenCapture {
                 log::error!("Could not start the capture thread: {e}");
             }
         }
-        Self { cancelled }
+        Self { cancelled, audio_gate }
     }
 }
 
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
+        let _guard = self.audio_gate.lock().unwrap_or_else(|e| e.into_inner());
         self.cancelled.store(true, Ordering::Relaxed);
     }
 }
@@ -316,10 +324,14 @@ fn sleep_unless(cancelled: &AtomicBool, total: Duration) {
 }
 
 /// System audio for as long as the capture lives, reopened after errors.
-fn run_system_audio(input: Arc<AudioInput>, cancelled: Arc<AtomicBool>) {
+fn run_system_audio(input: Arc<AudioInput>, cancelled: Arc<AtomicBool>, app: Option<String>, gate: Arc<Mutex<()>>) {
     let mut warned = false;
     while !cancelled.load(Ordering::Relaxed) {
-        let mut stream = match Stream::system() {
+        let capture = match app.as_deref() {
+            Some(path) => Stream::application(path).map(|(s, pid)| (s, Some(pid))),
+            None => Stream::system().map(|s| (s, None)),
+        };
+        let (mut stream, pid) = match capture {
             Ok(stream) => stream,
             Err(e) => {
                 if !warned {
@@ -331,7 +343,7 @@ fn run_system_audio(input: Arc<AudioInput>, cancelled: Arc<AtomicBool>) {
             }
         };
         let opened = Instant::now();
-        let pumped = pump(&mut stream, &input, &cancelled, || {});
+        let pumped = pump(&mut stream, &input, &cancelled, Some(&gate), pid, || {});
         if opened.elapsed() >= RETRY_INTERVAL {
             warned = false; // It worked for a while: warn again next time.
         }
@@ -364,14 +376,25 @@ fn pump(
     stream: &mut Stream,
     input: &AudioInput,
     cancelled: &AtomicBool,
+    gate: Option<&Mutex<()>>,
+    pid: Option<u32>,
     mut seen: impl FnMut(),
 ) -> Result<(), String> {
+    let mut checked = Instant::now();
     let mut samples = Vec::new();
     while !cancelled.load(Ordering::Relaxed) {
         std::thread::sleep(AUDIO_POLL);
         samples.clear();
         let at = stream.read(&mut samples).map_err(|e| e.to_string())?;
+        if let Some(pid) = pid && checked.elapsed() >= Duration::from_secs(1) {
+            checked = Instant::now();
+            if !platform::process::is_alive(pid) {
+                return Err("application closed".into());
+            }
+        }
         if !samples.is_empty() {
+            let _guard = gate.map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+            if cancelled.load(Ordering::Relaxed) { break; }
             input.push_interleaved(&samples, wasapi::CHANNELS, at);
             seen();
         }
@@ -607,7 +630,7 @@ fn run_mic(
     if let Ok(mut opened) = state.opened.lock() {
         *opened = Some(stream.id().to_string());
     }
-    let result = pump(&mut stream, &input, &cancelled, || {
+    let result = pump(&mut stream, &input, &cancelled, None, None, || {
         state.seen.store(now_ms(), Ordering::Relaxed)
     });
     if let Err(e) = result {
