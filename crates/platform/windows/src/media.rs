@@ -111,10 +111,15 @@ impl VideoSample {
     pub fn copy_bgra(&self, dst: &mut [u8], stride: usize) -> Result<(), Error> {
         let row = self.width as usize * 4;
         let rows = self.height as usize;
-        if stride < row || dst.len() < stride * rows.saturating_sub(1) + row {
+        let bytes = row.checked_mul(rows).ok_or_else(fail)?;
+        let end = stride.checked_mul(rows.saturating_sub(1)).and_then(|n| n.checked_add(row)).ok_or_else(fail)?;
+        if bytes == 0 || stride < row || dst.len() < end {
             return Err(fail());
         }
-        let mut packed = vec![0u8; row * rows];
+        // The compositor uses tightly packed BGRA. Write into its allocation
+        // directly, retaining the padded-stride path for other callers.
+        let mut scratch = (stride != row).then(|| vec![0u8; bytes]);
+        let packed = scratch.as_deref_mut().unwrap_or(&mut dst[..bytes]);
         // SAFETY: the buffer stays locked while its rows are copied; the pitch
         // comes from the buffer (negative for bottom-up images).
         unsafe {
@@ -127,7 +132,7 @@ impl VideoSample {
                     return Err(fail());
                 }
                 two_d.Lock2D(&mut scan0, &mut pitch)?;
-                copy_rows(&mut packed, scan0, pitch as isize, row, rows);
+                copy_rows(packed, scan0, pitch as isize, row, rows);
                 two_d.Unlock2D()?;
             } else {
                 let mut data = std::ptr::null_mut();
@@ -137,7 +142,7 @@ impl VideoSample {
                 if fits {
                     // RGB32 without a 2D buffer is bottom-up.
                     let last = data.add(row * (rows - 1));
-                    copy_rows(&mut packed, last, -(row as isize), row, rows);
+                    copy_rows(packed, last, -(row as isize), row, rows);
                 }
                 buffer.Unlock()?;
                 if !fits {
@@ -145,11 +150,13 @@ impl VideoSample {
                 }
             }
         }
-        for (src, out) in packed.chunks_exact(row).zip(dst.chunks_mut(stride)) {
-            out[..row].copy_from_slice(src);
-            // RGB32 leaves the fourth byte undefined: make it opaque.
-            for alpha in out[..row].iter_mut().skip(3).step_by(4) {
-                *alpha = 255;
+        // RGB32 leaves the fourth byte undefined: make it opaque.
+        for pixel in packed.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        if let Some(scratch) = scratch {
+            for (src, out) in scratch.chunks_exact(row).zip(dst.chunks_mut(stride)) {
+                out[..row].copy_from_slice(src);
             }
         }
         Ok(())
@@ -400,6 +407,13 @@ mod tests {
                 frame.copy_bgra(&mut pixels, 160 * 4).unwrap();
                 assert!(pixels.iter().skip(3).step_by(4).all(|a| *a == 255));
                 assert!(pixels.iter().any(|b| *b > 64), "not black");
+                let mut padded = vec![17; 648 * 90];
+                frame.copy_bgra(&mut padded, 648).unwrap();
+                for (src, out) in pixels.chunks_exact(640).zip(padded.chunks_exact(648)) {
+                    assert_eq!(src, &out[..640]);
+                    assert_eq!(&out[640..], &[17; 8]);
+                }
+                assert!(frame.copy_bgra(&mut pixels[..640], 640).is_err());
             }
             frames += 1;
         }

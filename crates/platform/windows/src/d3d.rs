@@ -180,12 +180,15 @@ float4 ps_luma(float4 pos : SV_Position) : SV_Target {
 float4 ps_chroma(float4 pos : SV_Position) : SV_Target {
     int2 base = int2(pos.xy) * 2;
     int2 last = int2(target.xy) - 1;
-    float2 sum = 0;
-    for (int i = 0; i < 4; i++) {
+    // Both matrices and their range offsets are affine. Average RGB first
+    // and transform once per chroma pair. Round only the final result.
+    float3 sum = 0;
+    [unroll] for (int i = 0; i < 4; i++) {
         int2 p = min(base + int2(i & 1, i >> 1), last);
-        sum += ycbcr(t0.Load(int3(p, 0)).rgb).yz;
+        sum += t0.Load(int3(p, 0)).rgb;
     }
-    return float4(q8(sum.x / 4), q8(sum.y / 4), 0, 1);
+    float2 uv = ycbcr(sum * 0.25).yz;
+    return float4(q8(uv.x), q8(uv.y), 0, 1);
 }
 "#;
 

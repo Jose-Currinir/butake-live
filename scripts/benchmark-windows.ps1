@@ -22,6 +22,7 @@ if ($MultiSource) {
     & $FFmpeg -y -v error -f lavfi -i 'testsrc=size=640x360:rate=30' -t 16 -c:v libx264 -preset veryfast -crf 24 -pix_fmt yuv420p $pip
     if ($LASTEXITCODE) { throw 'No se pudo crear el segundo vídeo' }
 }
+if (!$Av1 -and $env:MIDULIVE_H264_FAST -eq '1') { $size += '-fast' }
 $lines = @("### $codec $size", '', '| Vista previa | Hardware | FPS de render | FPS codificados | CPU % | Pico MB | Retrasados | Fallidos | BGRA ms/frame | Ciclo p95 ms | Fuera de plazo |', '|---|---|---|---|---|---|---|---|---|---|---|')
 foreach ($mode in 'preview','no-preview','preview-bgra') {
     $file = Join-Path $dir.FullName "$codec-$size-$mode.json"

@@ -29,6 +29,22 @@ Para comparar tres grabaciones sintéticas con el mismo movimiento y tono de pru
 
 El primer comando usa H.264 a 720p30. Cada ejecución compara la vista previa del motor, la grabación sin vista previa y la vista previa con conversión a BGRA. Esta última mide la preparación de cada imagen nueva para la interfaz, sin subir texturas a la ventana. La escena mueve una figura diez veces por segundo y mantiene la cadencia de grabación indicada. Cada opción es independiente. `-FullHD` activa 1080p60 y `-Av1` exige un codificador AV1 por hardware. Los JSON de `dist/performance` guardan una muestra por segundo. La tabla omite el primer segundo al promediar CPU y fps. La GPU corresponde al sistema y puede ser nula. La CI comprueba que avanza la codificación, que se escribe el archivo y que la vista previa responde al ajuste. Los tiempos de una máquina virtual no predicen el rendimiento de una GPU física.
 
+### Carga multifuente a 1080p60
+
+Con FFmpeg y libx264 disponibles en el PATH, ejecuta desde la raíz
+
+```powershell
+./scripts/benchmark-windows.ps1 -MultiSource -Seconds 60
+```
+
+La escena combina dos archivos H.264 independientes (720p60 con tono y 360p30 silenciado), chat simulado cada 500 ms, contador, texto, barra animada y fondo. Los clips de 16 segundos se generan en `target/benchmark-clips` y se repiten. Puedes pasar `-FFmpeg` con la ruta del ejecutable o añadir `-Av1` en un equipo compatible.
+
+Para repetir con H.264 por software de baja complejidad, configura `$env:MIDULIVE_H264_FAST = '1'` antes de arrancar la aplicación o el script. Recupera el comportamiento predeterminado con `Remove-Item Env:MIDULIVE_H264_FAST`. Este ajuste experimental solicita [menor complejidad al codificador](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder) y puede reducir la calidad al mismo bitrate. Solo afecta al codificador H.264 por software. Comprueba el campo `hardware` en el informe. Los resultados de esta variante llevan el sufijo `-fast` en el nombre de la escena.
+
+El informe comprueba que los dos vídeos avanzan. En `samples[].video_frames` aparecen primero el secundario y después el principal. Los recuentos son imágenes presentadas por fuente, no fotogramas codificados. Tras el primer segundo, `timings` mide la composición del programa, la entrega al codificador y el ciclo del hilo de render. El envío no incluye el trabajo asíncrono del codificador. El percentil 95 indica cuánto tardó como máximo el 95 % de los ciclos. El presupuesto de 60 fps es 16,67 ms por ciclo.
+
+La CI conserva los JSON aunque la máquina no alcance 60 fps. En la prueba de carga, los retrasos o pérdidas generan un aviso. La prueba falla si los vídeos no avanzan, la grabación no progresa o falta la vista previa solicitada. La comprobación a 720p30 sigue exigiendo cero fallos de codificación.
+
 ## Audio por aplicación y AV1
 
 En Ajustes → Audio activa el sonido del sistema y selecciona una aplicación abierta. El canal captura el árbol del proceso elegido. Para comprobarlo reproduce tonos diferentes en dos aplicaciones, cierra la seleccionada y vuelve a abrirla. Solo debe oírse su tono, con silencio durante el cierre. Vuelve a elegir todo el sistema para recuperar la mezcla. Se necesita [captura por proceso de Windows](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ne-audioclientactivationparams-process_loopback_mode) y acceso al ejecutable.

@@ -602,6 +602,14 @@ impl VideoEncoder {
         let d3d = gpu.map(|gpu| Self::share_device(&mft, gpu)).transpose()?;
         let codec = mft.cast::<ICodecAPI>().ok();
         if let Some(codec) = &codec {
+            // Opt in only. Software H.264 can trade compression efficiency for
+            // throughput without changing frame size, frame rate or rate control.
+            if !hardware && s.format == VideoFormat::H264
+                && std::env::var_os("MIDULIVE_H264_FAST").is_some_and(|v| v == "1")
+                && !set(codec, CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(0u32))
+            {
+                log::warn!("Software H.264 encoder rejected the low complexity setting");
+            }
             // Best effort: encoders support different subsets of these properties.
             let mode = match (s.quality, s.cbr) {
                 (Some(_), _) => eAVEncCommonRateControlMode_Quality,
@@ -834,6 +842,10 @@ fn scale_plane(dst: &mut [u8], width: usize, src: &Plane, bpp: usize) {
         return;
     }
     let height = dst.len() / row_len;
+    if src.width == width && src.height == height && src.stride == row_len && src.data.len() == dst.len() {
+        dst.copy_from_slice(src.data);
+        return;
+    }
     for (y, row) in dst.chunks_exact_mut(row_len).enumerate() {
         let sy = (y * src.height / height.max(1)).min(src.height - 1);
         let line = src.row(sy, src.width * bpp);

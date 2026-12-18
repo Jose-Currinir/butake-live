@@ -35,6 +35,16 @@ jobs:
       - name: NASM
         run: choco install nasm -y --no-progress
 
+      - name: FFmpeg para pruebas de vídeo y rendimiento
+        run: |
+          python -m pip install --only-binary=:all: --no-deps imageio-ffmpeg==0.6.0
+          if ($LASTEXITCODE) { throw 'No se pudo instalar FFmpeg' }
+          $ffmpeg = python -c "import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())"
+          if ($LASTEXITCODE) { throw 'No se encontró FFmpeg' }
+          $tools = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/benchmark-tools"
+          Copy-Item $ffmpeg (Join-Path $tools.FullName 'ffmpeg.exe')
+          $tools.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Pruebas
         run: |
           $env:PATH = "C:\Program Files\NASM;$env:PATH"
@@ -49,12 +59,12 @@ jobs:
         run: ./scripts/benchmark-windows.ps1 -Seconds 6
 
       - name: Carga a 1080p60 con siete fuentes
-        run: |
-          python -m pip install --only-binary=:all: --no-deps imageio-ffmpeg==0.6.0
-          if ($LASTEXITCODE) { throw 'No se pudo instalar FFmpeg' }
-          $ffmpeg = python -c "import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())"
-          if ($LASTEXITCODE) { throw 'No se encontró FFmpeg' }
-          ./scripts/benchmark-windows.ps1 -MultiSource -Seconds 12 -FFmpeg $ffmpeg
+        run: ./scripts/benchmark-windows.ps1 -MultiSource -Seconds 12
+
+      - name: Comparar H.264 por software de baja complejidad
+        env:
+          MIDULIVE_H264_FAST: '1'
+        run: ./scripts/benchmark-windows.ps1 -MultiSource -Seconds 12
 
       - uses: actions/upload-artifact@v4
         if: always()

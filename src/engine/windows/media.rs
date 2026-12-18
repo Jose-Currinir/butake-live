@@ -4,7 +4,7 @@
 
 use super::audio::{AudioInput, BLOCK_FRAMES, SAMPLE_RATE};
 use super::capture::FrameSlot;
-use super::devices::bgra_image;
+use platform::cv::{BufferPool, ColorMatrix, PixelBuffer, formats::kCVPixelFormatType_32BGRA};
 use platform::media::{Asset, Reader, VideoSample};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -262,11 +262,18 @@ fn open(asset: &Asset, start: Duration, with_video: bool) -> Option<Reader> {
 }
 
 /// The frame as a pixel buffer for the compositor.
-fn image(sample: &VideoSample) -> Option<platform::cv::PixelBuffer> {
+fn image(sample: &VideoSample, pool: &mut Option<BufferPool>) -> Option<PixelBuffer> {
     let (width, height) = sample.size();
-    bgra_image(width, height, |data, stride| {
-        sample.copy_bgra(data, stride).is_ok()
-    })
+    if pool.as_ref().is_none_or(|p| (p.width, p.height) != (width, height)) {
+        *pool = BufferPool::new(width, height, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709);
+    }
+    let mut frame = pool.as_ref()?.next_for_overwrite()?;
+    {
+        let mut lock = frame.lock()?;
+        let plane = lock.plane_mut(0)?;
+        sample.copy_bgra(plane.data, plane.stride).ok()?;
+    }
+    Some(frame.into_shared())
 }
 
 /// Plays (what is left of) a pass with the clock starting at `origin`. Audio
@@ -284,6 +291,7 @@ fn run_pass(
     active: &AtomicBool,
     with_video: bool,
 ) -> PassEnd {
+    let mut pool = None;
     let mut next_frame = pass.next_video();
     let mut audio: Vec<f32> = Vec::new();
     let mut audio_pos = 0usize; // samples (not frames) of `audio` already delivered
@@ -366,7 +374,7 @@ fn run_pass(
             if next_frame
                 .as_ref()
                 .is_none_or(|next| next.pts > origin.elapsed())
-                && let Some(image) = image(&sample)
+                && let Some(image) = image(&sample, &mut pool)
                 && let Some(when) = origin.checked_add(time)
             {
                 slot.schedule(when, image);

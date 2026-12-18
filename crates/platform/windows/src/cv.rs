@@ -5,7 +5,7 @@
 
 #![allow(non_upper_case_globals)]
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::d3d::GpuImage;
 
@@ -38,6 +38,10 @@ struct PlaneBuf {
     height: usize,
 }
 
+// Keep at most one spare allocation per output size. A frame in a queue or
+// in the UI cannot return its planes until the final reader releases it.
+type Spare = Mutex<Option<Vec<PlaneBuf>>>;
+
 #[derive(Debug)]
 struct Inner {
     width: usize,
@@ -47,6 +51,19 @@ struct Inner {
     /// CPU pixels; empty until read back when the frame lives on the GPU.
     planes: OnceLock<Vec<PlaneBuf>>,
     gpu: Option<Arc<GpuImage>>,
+    recycle: Weak<Spare>,
+    readback: Mutex<()>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(pool) = self.recycle.upgrade()
+            && let Ok(mut spare) = pool.try_lock()
+            && spare.is_none()
+        {
+            *spare = self.planes.take();
+        }
+    }
 }
 
 impl Inner {
@@ -64,7 +81,7 @@ impl Inner {
             }
             _ => return None,
         };
-        Some(Self { width, height, format, matrix, planes: OnceLock::from(planes), gpu: None })
+        Some(Self { width, height, format, matrix, planes: OnceLock::from(planes), gpu: None, recycle: Weak::new(), readback: Mutex::new(()) })
     }
 
     fn is_planar(&self) -> bool {
@@ -80,6 +97,12 @@ impl Inner {
             return Some(planes);
         }
         let image = self.gpu.as_ref()?;
+        // Preview and software encoding can request the same GPU frame at
+        // once. Serialize only the initial download, and allow failed reads to retry.
+        let _guard = self.readback.lock().ok()?;
+        if let Some(planes) = self.planes.get() {
+            return Some(planes);
+        }
         let sizes = [(self.width, self.height), (self.width.div_ceil(2), self.height.div_ceil(2))];
         let planes = image
             .read()?
@@ -144,6 +167,8 @@ impl PixelBuffer {
             matrix: ColorMatrix::Bt709,
             planes: OnceLock::new(),
             gpu: Some(image),
+            recycle: Weak::new(),
+            readback: Mutex::new(()),
         }))
     }
 
@@ -162,6 +187,8 @@ impl PixelBuffer {
             matrix,
             planes: OnceLock::new(),
             gpu: Some(image),
+            recycle: Weak::new(),
+            readback: Mutex::new(()),
         }))
     }
 
@@ -247,22 +274,48 @@ impl WriteLock<'_> {
     }
 }
 
-/// Hands out new frames of one size and format. No recycling yet: each frame
-/// is a fresh allocation.
+/// Hands out frames of one size and format.
 pub struct BufferPool {
     pub width: u32,
     pub height: u32,
     pixel_format: u32,
     matrix: ColorMatrix,
+    spare: Arc<Spare>,
 }
 
 impl BufferPool {
     pub fn new(width: u32, height: u32, pixel_format: u32, matrix: ColorMatrix) -> Option<Self> {
-        PixelBufferMut::new(width, height, pixel_format, matrix)?;
-        Some(Self { width, height, pixel_format, matrix })
+        if width == 0 || height == 0 || !matches!(pixel_format, kCVPixelFormatType_32BGRA | kCVPixelFormatType_OneComponent8
+            | kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange | kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+            return None;
+        }
+        Some(Self { width, height, pixel_format, matrix, spare: Arc::default() })
     }
 
-    pub fn release_unused(&self) {}
+    pub fn release_unused(&self) {
+        if let Ok(mut spare) = self.spare.lock() { *spare = None; }
+    }
+
+    /// The caller must write every pixel before publishing the frame.
+    pub fn next_for_overwrite(&self) -> Option<PixelBufferMut> {
+        let recycle = Arc::downgrade(&self.spare);
+        let planes = self.spare.try_lock().ok().and_then(|mut slot| slot.take());
+        if let Some(planes) = planes {
+            return Some(PixelBufferMut(Inner {
+                width: self.width as usize,
+                height: self.height as usize,
+                format: self.pixel_format,
+                matrix: self.matrix,
+                planes: OnceLock::from(planes),
+                gpu: None,
+                recycle,
+                readback: Mutex::new(()),
+            }));
+        }
+        let mut frame = self.next_mut()?;
+        frame.0.recycle = recycle;
+        Some(frame)
+    }
 
     pub fn next(&self) -> Option<PixelBuffer> {
         self.next_mut().map(PixelBufferMut::into_shared)
@@ -296,6 +349,27 @@ mod tests {
         let shared = buf.into_shared();
         assert_eq!(shared.lock_read().unwrap().plane(0).unwrap().row(0, 8)[4], 200);
         assert_eq!(shared.clone(), shared);
+    }
+
+    #[test]
+    fn overwrite_pool_waits_for_the_last_reader() {
+        let pool = BufferPool::new(64, 32, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
+        let mut first = pool.next_for_overwrite().unwrap();
+        first.lock().unwrap().plane_mut(0).unwrap().data[0] = 42;
+        let frame = first.into_shared();
+        let reader = frame.clone();
+        drop(frame);
+        let second = pool.next_for_overwrite().unwrap();
+        assert_eq!(reader.lock_read().unwrap().plane(0).unwrap().data[0], 42);
+        assert!(pool.spare.lock().unwrap().is_none());
+        drop(reader);
+        let recycled = pool.next_for_overwrite().unwrap().into_shared();
+        assert_eq!(recycled.lock_read().unwrap().plane(0).unwrap().data[0], 42);
+        drop(second);
+        pool.release_unused();
+        assert!(pool.spare.lock().unwrap().is_none());
+        drop(pool);
+        assert_eq!(recycled.lock_read().unwrap().plane(0).unwrap().data[0], 42);
     }
 
     #[test]

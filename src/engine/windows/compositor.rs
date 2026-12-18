@@ -837,7 +837,7 @@ impl Compositor {
             let output = if !preview && gpu.device().nv12_frames() {
                 compose_gpu::Output::Frame(w, h)
             } else {
-                compose_gpu::Output::Buffer(out.insert(pool.as_ref()?.next_mut()?))
+                compose_gpu::Output::Buffer(out.insert(pool.as_ref()?.next_for_overwrite()?))
             };
             let drawn = gpu.render(
                 canvas,
@@ -871,7 +871,7 @@ impl Compositor {
         }
         let mut out = match out {
             Some(out) => out,
-            None => pool.as_ref()?.next_mut()?,
+            None => pool.as_ref()?.next_for_overwrite()?,
         };
         let (tw, th) = (w as usize, h as usize);
         self.rgb.resize(tw * th * 3, 0);
