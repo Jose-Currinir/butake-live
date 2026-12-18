@@ -12,12 +12,12 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const browser = await chromium.launch({
     channel: 'chrome',
     headless: true,
-    args: [
-      '--use-fake-ui-for-media-stream',
-      '--use-fake-device-for-media-stream',
+    ignoreDefaultArgs: [
       '--disable-background-timer-throttling',
       '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
     ],
+    args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'],
   });
   const app = spawn(
     process.env.STUDIO_APP ||
@@ -49,6 +49,37 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     for (let i = 0; i < 160 && !link; i++) await pause(100);
     assert.ok(link, 'Studio URL missing');
     const host = await page();
+    await host.addInitScript(() => {
+      const send = WebSocket.prototype.send;
+      window.transfer = { frames: 0, bytes: 0, peakPending: 0 };
+      let pending = 0,
+        lastAudio;
+      WebSocket.prototype.send = function (data) {
+        if (!this.tracked) {
+          this.tracked = true;
+          this.addEventListener('message', (ev) => {
+            if (JSON.parse(ev.data).type === 'frame') pending--;
+          });
+        }
+        const size = data.size || data.byteLength || 0;
+        if (size === 1921) {
+          const now = performance.now();
+          if (lastAudio) {
+            window.transfer.maxAudioGapMs = Math.max(
+              window.transfer.maxAudioGapMs || 0,
+              Math.round(now - lastAudio),
+            );
+          }
+          lastAudio = now;
+        }
+        if (size > 2000) {
+          window.transfer.peakPending = Math.max(window.transfer.peakPending, ++pending);
+          window.transfer.frames++;
+          window.transfer.bytes += size;
+        }
+        return send.call(this, data);
+      };
+    });
     await host.goto(link);
     await host.waitForFunction(() => document.getElementById('link').value.includes('#guest='));
     const url = await host.inputValue('#link');
@@ -98,20 +129,56 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     }
     const a = await join('Alicia');
     const b = await join('Dani');
+    const extra = process.env.STUDIO_FOUR ? [await join('Ana'), await join('Joel')] : [];
+    // Exercise a real offer/answer with fresh ICE credentials, without
+    // disrupting the test machine's network or touching real devices.
+    await b.evaluate(() => {
+      const pc = guestPeer.pc;
+      window.previousOffer = pc.localDescription.sdp.match(/a=ice-ufrag:(.+)/)[1];
+      Object.defineProperty(pc, 'connectionState', { value: 'failed', configurable: true });
+      pc.dispatchEvent(new Event('connectionstatechange'));
+    });
+    await b.waitForFunction(
+      () =>
+        guestPeer.pc.localDescription.sdp.match(/a=ice-ufrag:(.+)/)[1] !== window.previousOffer &&
+        guestPeer.pc.signalingState === 'stable',
+    );
+    await b.evaluate(() => {
+      delete guestPeer.pc.connectionState;
+      guestPeer.pc.dispatchEvent(new Event('connectionstatechange'));
+    });
+    await b.waitForFunction(() => document.querySelector('#status').textContent === 'En espera');
+    console.log('ICE restart OK');
     await host.waitForSelector('.person button.primary:enabled');
     assert.equal(await host.textContent('#live'), 'Sin invitados');
-    console.log('waiting room x2');
+    console.log('waiting room', await host.textContent('#count'));
+    assert.equal(await host.evaluate(() => window.transfer.frames), 0);
     await pause(1400);
-    await host.locator('.person').first().locator('.primary').click();
-    await host.locator('.person').last().locator('.primary').click();
+    for (const take of await host.locator('.person .primary').all()) await take.click();
     await a.waitForFunction(() => document.querySelector('#status').textContent === 'En escena');
     await pause(1300);
     await a.click('#share');
     await host.waitForFunction(() => document.querySelectorAll('.person video')[1].videoWidth === 640);
     await pause(1700);
+    assert.equal(await host.textContent('#live'), 2 + extra.length + ' en escena');
+    assert.ok(await a.isVisible('#pip'));
+    for (const page of [a, host]) {
+      await page.setViewportSize({ width: 375, height: 812 });
+      assert.ok(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        'mobile overflow',
+      );
+      await page.setViewportSize({ width: 1240, height: 800 });
+    }
     console.log('live and screen', await host.textContent('#live'), await host.textContent('#notice'));
     if (process.env.STUDIO_SCREENSHOT) {
-      await host.screenshot({ path: process.env.STUDIO_SCREENSHOT, mask: [host.locator('#link')] });
+      await a.screenshot({ path: process.env.STUDIO_SCREENSHOT + '.guest.png' });
+      await host.screenshot({
+        path: process.env.STUDIO_SCREENSHOT,
+        mask: [host.locator('#link')],
+        maskColor: '#101118',
+        fullPage: true,
+      });
     }
     await host.locator('.person').first().getByText('Silenciar').click();
     await a.waitForFunction(() => document.querySelector('#hint').textContent.includes('silenciado'));
@@ -119,6 +186,8 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     await host.locator('.person').first().getByText('Reactivar sonido').click();
     await a.click('#share');
     await pause(1000);
+    for (const g of extra) await g.click('#exit');
+    await host.waitForFunction(() => document.querySelectorAll('.person').length === 2);
     await host.locator('.person').last().locator('.danger').click();
     await b.waitForFunction(() => document.querySelector('#status').textContent === 'Desconectado');
     await host.waitForFunction((old) => document.querySelector('#link').value !== old, url);
@@ -133,6 +202,12 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     await c.waitForFunction(() => document.querySelector('#status').textContent === 'Desconectado');
     await host.locator('.person').first().locator('.primary').click();
     assert.equal(await host.textContent('#live'), 'Sin invitados');
+    const transfer = await host.evaluate(() => window.transfer);
+    console.log(transfer);
+    assert.equal(transfer.peakPending, 1);
+    assert.ok(transfer.frames > 40 && transfer.bytes / transfer.frames < 200000);
+    await pause(300);
+    assert.equal(await host.evaluate(() => window.transfer.frames), transfer.frames);
     await pause(1400);
     await host.click('#exit');
     await a.waitForFunction(() => document.querySelector('#status').textContent === 'Desconectado');

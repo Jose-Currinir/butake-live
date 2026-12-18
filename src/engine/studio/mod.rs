@@ -2,7 +2,7 @@
 use super::{
     audio::{AudioInput, Mixer},
     capture::FrameSlot,
-    sys::{BufferPool, ColorMatrix},
+    sys::{BufferPool, ColorMatrix, PixelBuffer},
 };
 use axum::{
     Router,
@@ -242,17 +242,32 @@ async fn director_socket(room: Arc<Room>, mut socket: WebSocket) {
         HEIGHT as u32,
         kCVPixelFormatType_32BGRA,
         ColorMatrix::Bt709,
-    );
+    )
+    .map(Arc::new);
+    let mut jobs = tokio::task::JoinSet::new();
+    let mut cleared = false;
     loop {
         tokio::select! {
+            result = jobs.join_next(), if !jobs.is_empty() => {
+                let frame = result.and_then(Result::ok).flatten();
+                let ok = cleared || frame.is_some();
+                if !cleared && let Some(frame) = frame {
+                    room.slot.publish(frame);
+                }
+                if !send(&mut socket,json!({"type":"frame","ok":ok})).await {break;}
+            }
             next = rx.recv() => {
                 let Some(msg) = next else {break};
                 if !send(&mut socket,msg).await {break;}
             }
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Binary(body))) => match body.split_first() {
-                    Some((1,rgba)) if rgba.len()==PIXELS => {
-                        if let Some(pool) = &pool { publish(pool,&room.slot,rgba); }
+                    // Acknowledge only after decoding. Never queue stale frames or
+                    // block PCM and signaling on the single-threaded runtime.
+                    Some((3,_)) if jobs.is_empty() => {
+                        cleared = false;
+                        let pool = pool.clone();
+                        jobs.spawn_blocking(move || decode(pool.as_deref()?, &body[1..]));
                     }
                     Some((2,pcm)) if pcm.len()==1920 => {
                         let samples = pcm.as_chunks::<2>().0.iter().map(|&s|i16::from_le_bytes(s)).collect::<Vec<_>>();
@@ -270,7 +285,7 @@ async fn director_socket(room: Arc<Room>, mut socket: WebSocket) {
                             let _ = peer.try_send(msg["signal"].clone());
                         },
                         Some("remove") => {active.peers.remove(id);}
-                        Some("clear") => { room.slot.clear(); room.audio.clear(); }
+                        Some("clear") => { cleared = true; room.slot.clear(); room.audio.clear(); }
                         Some("rotate") => if let Ok(key) = token() {
                             active.invite = key.clone();
                             let _ = tx.try_send(json!({"type":"invite","key":key}));
@@ -295,27 +310,38 @@ async fn director_socket(room: Arc<Room>, mut socket: WebSocket) {
     room.active.lock().take();
 }
 
-fn publish(pool: &BufferPool, slot: &FrameSlot, rgba: &[u8]) -> Option<()> {
+fn decode(pool: &BufferPool, jpeg: &[u8]) -> Option<PixelBuffer> {
+    use zune_jpeg::{
+        JpegDecoder,
+        zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+    };
+    let options = DecoderOptions::default()
+        .set_max_width(WIDTH)
+        .set_max_height(HEIGHT)
+        .jpeg_set_out_colorspace(ColorSpace::BGRA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
+    decoder.decode_headers().ok()?;
+    if decoder.dimensions() != Some((WIDTH, HEIGHT)) || decoder.output_buffer_size() != Some(PIXELS)
+    {
+        return None;
+    }
     let mut frame = pool.next_mut()?;
     {
         let mut lock = frame.lock()?;
         let plane = lock.plane_mut(0)?;
-        for (src, row) in rgba
-            .chunks_exact(WIDTH * 4)
-            .zip(plane.data.chunks_mut(plane.stride))
-        {
-            for (pixel, &[r, g, b, _]) in row
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0)
+        if plane.stride == WIDTH * 4 {
+            decoder.decode_into(plane.data.get_mut(..PIXELS)?).ok()?;
+        } else {
+            let data = decoder.decode().ok()?;
+            for (src, row) in data
+                .chunks_exact(WIDTH * 4)
+                .zip(plane.data.chunks_mut(plane.stride))
             {
-                *pixel = [b, g, r, 255];
+                row.get_mut(..WIDTH * 4)?.copy_from_slice(src);
             }
         }
     }
-    slot.publish(frame.into_shared());
-    Some(())
+    Some(frame.into_shared())
 }
 
 fn tunnel_url(line: &str) -> Option<&str> {

@@ -31,9 +31,9 @@
       flex-wrap: wrap;
     }
     header {
-      padding: 22px 0;
+      padding: 16px 0;
       border-bottom: 1px solid var(--edge);
-      margin-bottom: 30px;
+      margin-bottom: 20px;
     }
     mark {
       background: var(--mint);
@@ -80,7 +80,7 @@
     }
     .grid {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(320px, 345px);
+      grid-template-columns: minmax(0, 1fr) minmax(355px, 380px);
       gap: 24px;
       align-items: start;
     }
@@ -160,51 +160,183 @@
     }
     #people {
       display: grid;
-      gap: 12px;
+      min-width: 0;
+      gap: 7px;
     }
     .person {
-      padding-top: 16px;
+      padding-top: 7px;
       border-top: 1px solid var(--edge);
       display: grid;
-      gap: 12px;
+      min-width: 0;
+      gap: 7px;
     }
     .person video {
-      width: 96px;
+      width: 84px;
       aspect-ratio: 16/9;
       background: #0a0b10;
       border-radius: 8px;
     }
     .person strong {
+      font-size: 16px;
       overflow-wrap: anywhere;
     }
     .person button {
       font-size: 13px;
-      padding: 7px 9px;
+      padding: 8px 6px;
     }
     .person .row {
       gap: 7px;
     }
-    .person .grow {
-      min-width: 84px;
-    }
-    .person video {
-      width: 83px;
-    }
+
     .person input {
       padding: 0;
       accent-color: var(--mint);
-      margin: 4px 0;
+      margin: 2px 0;
     }
     #notice {
       color: #ffcf83;
       overflow-wrap: anywhere;
       margin: 12px 0;
     }
+
+    .actions {
+      display: grid;
+      grid-template-columns: 1.3fr 1.25fr auto;
+      gap: 6px;
+    }
+    .sound {
+      font-size: 13px;
+      color: #bcc1d1;
+    }
+    .sound input {
+      min-width: 0;
+      flex: 1;
+    }
+    output {
+      width: 48px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .active {
+      color: var(--mint);
+    }
+    button[aria-pressed='true'] {
+      color: var(--mint);
+      border-color: #438065;
+      background: #17342c;
+    }
+    #pip {
+      position: absolute;
+      bottom: 4%;
+      right: 3%;
+      width: 24%;
+      height: auto;
+      border-radius: 10px;
+      box-shadow: 0 2px 16px #0008;
+    }
+    #rate {
+      font-variant-numeric: tabular-nums;
+    }
+    .on:before {
+      content: '';
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      margin-right: 7px;
+      vertical-align: 2px;
+    }
     #link {
       font: 13px monospace;
+      min-width: 100px;
+      color: #b5bbcc;
     }
-    #return {
+    .invite {
+      gap: 10px;
+    }
+    .invite button,
+    #listen,
+    #talk {
+      font-size: 14px;
+    }
+    .invite h2 {
+      font-size: 16px;
+    }
+    .invite small {
+      max-width: 68ch;
+    }
+    #guest button {
+      flex: auto;
+    }
+    #hint {
+      font-size: 15px;
+    }
+    #name:disabled {
+      color: #e1e6ef;
+      opacity: 1;
+    }
+
+    @media (min-width: 841px) {
+      #people {
+        max-height: max(250px, calc(100dvh - 188px));
+        overflow-y: auto;
+        padding-right: 4px;
+      }
+    }
+    #name {
+      margin-top: 6px;
+    }
+    #notice:empty {
       display: none;
+    }
+    #notice:not(:empty) {
+      background: #332c23;
+      padding: 12px 16px;
+      border-radius: 10px;
+    }
+    .person .grow {
+      min-width: 115px;
+    }
+
+    .person video {
+      object-fit: contain;
+    }
+    #people:empty {
+      display: none;
+    }
+    @media (max-width: 520px) {
+      header {
+        gap: 8px;
+      }
+      h1 {
+        flex-basis: 70% !important;
+      }
+      #exit {
+        margin-left: auto;
+      }
+      .stack {
+        gap: 12px;
+      }
+      .actions {
+        grid-template-columns: 1fr 1fr;
+      }
+      .actions .primary {
+        grid-column: 1/-1;
+      }
+      button {
+        padding: 10px;
+      }
+      .invite .row button {
+        flex: auto;
+      }
+      #link {
+        flex-basis: 100%;
+      }
+      #empty p,
+      #placeholder p {
+        font-size: 13px;
+      }
     }
     [hidden] {
       display: none !important;
@@ -225,7 +357,19 @@
     }
   </style>
   <header>
-    <mark>▮▮▮</mark>
+    <mark aria-hidden="true"
+      ><svg
+        width="21"
+        height="20"
+        viewBox="0 0 21 20"
+        style="display: block; margin: 4px 0"
+        fill="none"
+        stroke="currentColor"
+        stroke-linecap="round"
+        stroke-width="3"
+      >
+        <path d="M3 7v6M10 2v16M17 5v10" /></svg
+    ></mark>
     <h1 class="grow">Estudio de invitados</h1>
     <span class="pill" id="status" role="status">Conectando…</span
     ><button id="exit" class="danger" hidden>Salir</button>
@@ -235,7 +379,7 @@
     <section class="stack">
       <div class="row">
         <h2 class="grow">Salida a la escena</h2>
-        <span id="live" class="pill">Sin invitados</span>
+        <small id="rate">540p</small><span id="live" class="pill">Sin invitados</span>
       </div>
       <div class="stage">
         <canvas id="stage" width="960" height="540"></canvas>
@@ -248,33 +392,24 @@
         <button id="listen">Escuchar invitados</button><button id="talk">Hablar con invitados</button>
       </div>
       <small
-        >Usa auriculares y evita capturar el audio de este navegador por duplicado. El micrófono de este panel
-        solo llega a los invitados en escena. Mantén la pestaña visible.</small
+        >Usa auriculares y evita capturar el navegador dos veces. Tu micro solo llega a los invitados en
+        escena.</small
       >
-      <div class="card stack">
-        <h2>Invitación privada</h2>
-        <p id="scope">
-          Enlace de prueba para este equipo. Para invitar por Internet, abre un túnel temporal con
-          cloudflared. Solo comparte el enlace de este cuadro.
-        </p>
+      <section class="card stack invite">
         <div class="row">
-          <input id="link" class="grow" aria-label="Enlace de invitación" readonly /><button
-            class="primary"
-            id="copy"
-            disabled
-          >
-            Copiar enlace
-          </button>
+          <h2 class="grow">Invitación privada</h2>
+          <button id="public" disabled>Invitar por Internet</button>
+          <button id="renew" disabled>Renovar enlace</button>
         </div>
-        <div class="row">
-          <button id="public" disabled>Invitar por Internet</button
-          ><button id="renew" disabled>Renovar enlace</button>
-        </div>
-        <small
-          >Renovar invalida el enlace anterior. Expulsar también renueva el enlace. Los demás participantes
-          siguen conectados.</small
+        <small id="scope"
+          >Solo funciona en este equipo. Para invitar por Internet necesitas cloudflared.</small
         >
-      </div>
+        <div class="row">
+          <input id="link" class="grow" aria-label="Enlace de invitación" readonly />
+          <button class="primary" id="copy" disabled>Copiar enlace</button>
+        </div>
+        <small>Renovar o expulsar invalida el enlace anterior. Los demás invitados siguen conectados.</small>
+      </section>
     </section>
     <aside class="card stack">
       <div class="row">
@@ -290,7 +425,8 @@
   <main id="guest" class="grid" hidden>
     <section class="stack">
       <div class="stage">
-        <video id="self" autoplay muted playsinline></video>
+        <video id="pip" autoplay muted playsinline hidden></video
+        ><video id="self" autoplay muted playsinline></video>
         <div id="placeholder" class="center">
           <h2>Prepara tu entrada</h2>
           <p>Activa tu cámara o comparte una pantalla.</p>
@@ -306,16 +442,16 @@
       >
     </section>
     <aside class="card stack">
-      <h2>Entrar al estudio</h2>
+      <h2 id="guestTitle">Entrar al estudio</h2>
       <label
         >Tu nombre<input id="name" maxlength="32" autocomplete="nickname" placeholder="Nombre en pantalla"
       /></label>
-      <p>
+      <p id="privacy">
         El anfitrión verá tu previsualización y podrá añadirte al directo. La conexión WebRTC puede revelar tu
         IP al anfitrión.
       </p>
       <button id="join" class="primary">Entrar en la sala de espera</button
-      ><small id="hint">La cámara y el micrófono empiezan apagados.</small>
+      ><small id="hint" role="status">La cámara y el micrófono empiezan apagados.</small>
     </aside>
   </main>
   <script src="/studio.js" defer></script>

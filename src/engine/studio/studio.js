@@ -13,6 +13,13 @@ let invite,
 let finished = false,
   sending = false,
   timer;
+let revision = 0,
+  busy = false,
+  nextFrame = 0,
+  lastFrame = 0,
+  dirty = false;
+let delivered = 0,
+  measuredAt = 0;
 
 function notice(text) {
   $('notice').textContent = text;
@@ -38,12 +45,18 @@ function finish(reason) {
   if (finished) return;
   finished = true;
   clearInterval(timer);
+  sending = false;
+  for (const p of people.values()) release(p);
+  people.clear();
+  if (guestPeer) release(guestPeer);
+  if (worklet) worklet.port.close();
+  $('self').srcObject = $('pip').srcObject = null;
+  $('link').value = '';
   if (director) send({ type: 'end' });
   ws?.close();
   for (const item of Object.values(devices)) item?.stream.getTracks().forEach((t) => t.stop());
   presenter?.getTracks().forEach((t) => t.stop());
-  for (const p of people.values()) p.pc.close();
-  guestPeer?.pc.close();
+
   audio?.close();
   $('host').hidden = $('guest').hidden = $('exit').hidden = true;
   status('Desconectado');
@@ -54,7 +67,9 @@ window.addEventListener('pagehide', () => finish('Sesión finalizada.'));
 function connect(path, auth, handle) {
   ws = new WebSocket(location.origin.replace(/^http/, 'ws') + path);
   ws.onopen = () => send(auth);
-  ws.onmessage = (ev) => handle(JSON.parse(ev.data));
+  ws.onmessage = (ev) => {
+    if (!finished) handle(JSON.parse(ev.data));
+  };
   ws.onclose = () =>
     finish(
       director
@@ -81,9 +96,9 @@ function makePeer(signal, internet) {
       .then(async () => {
         if (msg.ice) {
           if (pc.remoteDescription) await pc.addIceCandidate(msg.ice);
-          else pending.push(msg.ice);
+          else if (pending.length < 64) pending.push(msg.ice);
         } else if (msg.sdp && msg.sdp.type === (director ? 'offer' : 'answer')) {
-          if (pc.remoteDescription) return;
+          if (pc.signalingState !== (director ? 'stable' : 'have-local-offer')) return;
           await pc.setRemoteDescription(msg.sdp);
           if (director) {
             await beforeAnswer();
@@ -135,7 +150,10 @@ function createHost() {
       // No sound on this output. Local monitoring is a separate opt-in path.
       program.connect(worklet).connect(audio.destination);
       worklet.port.onmessage = ({ data }) => {
-        if (sending && ws.readyState === 1 && ws.bufferedAmount < 4194304) ws.send(data);
+        if (!sending || ws.readyState !== WebSocket.OPEN) return;
+        if (ws.bufferedAmount < 256000) ws.send(data);
+        // Follow the audio clock even if the browser throttles page timers.
+        render();
       };
       return true;
     })
@@ -143,6 +161,7 @@ function createHost() {
   $('listen').onclick = action(async () => {
     await enableAudio();
     monitor.gain.value = monitor.gain.value ? 0 : 1;
+    $('listen').setAttribute('aria-pressed', String(!!monitor.gain.value));
     $('listen').textContent = monitor.gain.value ? 'Dejar de escuchar' : 'Escuchar invitados';
   });
   $('talk').onclick = action(async () => {
@@ -151,9 +170,21 @@ function createHost() {
       presenter.getTracks().forEach((t) => t.stop());
       presenter = null;
     } else {
-      presenter = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } });
-      audio.createMediaStreamSource(presenter).connect(micBus);
+      $('talk').disabled = true;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } });
+        if (finished) return stream.getTracks().forEach((t) => t.stop());
+        presenter = stream;
+        const track = stream.getAudioTracks()[0];
+        track.onended = () => {
+          if (presenter === stream) $('talk').click();
+        };
+        audio.createMediaStreamSource(presenter).connect(micBus);
+      } finally {
+        $('talk').disabled = false;
+      }
     }
+    $('talk').setAttribute('aria-pressed', String(!!presenter));
     $('talk').textContent = presenter ? 'Apagar mi micrófono' : 'Hablar con invitados';
   });
   $('copy').onclick = action(async () => {
@@ -176,6 +207,14 @@ function createHost() {
     send({ type: 'tunnel' });
   };
   connect('/director', { key }, (msg) => {
+    if (msg.type === 'frame') {
+      busy = false;
+      if (!msg.ok) {
+        dirty = true;
+        notice('No se pudo procesar el vídeo. Reintentando…');
+      } else if (sending) delivered++;
+      return;
+    }
     if (msg.type === 'invite') {
       invite = msg.key;
       $('copy').disabled = $('renew').disabled = false;
@@ -202,6 +241,7 @@ function createHost() {
       const s = msg.signal;
       if (!p || !s) return;
       if (s.media) {
+        p.mic = s.media.mic === true;
         p.camera = s.media.cam === true;
         p.screen = s.media.share === true;
         p.view.hidden = !p.camera;
@@ -217,9 +257,18 @@ function createHost() {
         });
       }
     }
-    if (invite) $('link').value = base + '/#guest=' + invite;
+    if (invite && ['public', 'invite'].includes(msg.type)) $('link').value = base + '/#guest=' + invite;
   });
-  timer = setInterval(render, 1000 / 24);
+  document.addEventListener('visibilitychange', () => {
+    dirty = true;
+    render();
+  });
+  audio.onstatechange = () => {
+    if (sending && audio.state !== 'running') notice('Audio en pausa. Pulsa el panel para reanudarlo.');
+  };
+  document.addEventListener('click', () => {
+    if (!finished && audio.state !== 'running') audio.resume().catch(() => {});
+  });
 }
 
 function addPerson({ id, name }, ready) {
@@ -231,12 +280,24 @@ function addPerson({ id, name }, ready) {
   p.input.gain.value = 0;
   p.view = document.createElement('video');
   p.slides = document.createElement('video');
-  p.slides.hidden = true;
+  p.view.hidden = p.slides.hidden = true;
+  p.routes = new Set();
+  p.routed = false;
+  for (const video of [p.view, p.slides]) {
+    const changed = () => {
+      if (p.live && !video.hidden) dirty = true;
+      video.callback = video.requestVideoFrameCallback?.(changed);
+    };
+    changed();
+  }
   p.pc.ontrack = ({ track, transceiver }) => {
     if (track.kind === 'audio') {
       p.source = remoteAudio(p, track);
       p.source.connect(p.input);
-    } else attach(transceiver.mid === '1' ? p.slides : p.view, track);
+    } else {
+      const cameras = p.pc.getTransceivers().filter((t) => t.receiver.track.kind === 'video');
+      attach(cameras.indexOf(transceiver) === 1 ? p.slides : p.view, track);
+    }
   };
   p.pc.onconnectionstatechange = () => {
     if (p.pc.connectionState === 'failed') {
@@ -254,10 +315,11 @@ function addPerson({ id, name }, ready) {
   const label = document.createElement('strong');
   label.textContent = name;
   p.state = document.createElement('small');
-  info.append(label, p.state);
+  p.media = document.createElement('small');
+  info.append(label, p.state, p.media);
   top.append(p.view, p.slides, info);
   const controls = document.createElement('div');
-  controls.className = 'row';
+  controls.className = 'actions';
   p.take = button(
     'Pasar a escena',
     async () => {
@@ -281,18 +343,24 @@ function addPerson({ id, name }, ready) {
     },
     'danger',
   );
-  const volume = document.createElement('input');
+  const volume = (p.volumeSlider = document.createElement('input'));
+  const level = document.createElement('output');
+  level.textContent = '100 %';
+  const sound = document.createElement('div');
+  sound.className = 'row sound';
+  sound.append('Volumen', volume, level);
   volume.type = 'range';
   volume.min = 0;
   volume.max = 100;
   volume.value = 100;
   volume.setAttribute('aria-label', 'Volumen de ' + name);
   volume.oninput = () => {
+    level.textContent = volume.value + ' %';
     p.volume = volume.valueAsNumber / 100;
     p.input.gain.value = p.live && !p.muted ? p.volume : 0;
   };
-  controls.append(p.take, p.mute, kick, volume);
-  p.el.append(top, controls);
+  controls.append(p.take, p.mute, kick);
+  p.el.append(top, sound, controls);
   $('people').append(p.el);
   people.set(id, p);
   refresh();
@@ -301,15 +369,28 @@ function removePerson(id) {
   const p = people.get(id);
   if (!p) return;
   people.delete(id);
-  p.input.disconnect();
-  p.source?.disconnect();
-  if (p.player) p.player.srcObject = null;
-  p.pc.close();
-  p.back.stream.getTracks().forEach((t) => t.stop());
+  if (p.routed) micBus.disconnect(p.back);
+  release(p);
   p.el.remove();
   refresh();
 }
+function release(p) {
+  clearTimeout(p.retry);
+  p.input?.disconnect();
+  p.source?.disconnect();
+  if (p.player) p.player.srcObject = null;
+  for (const video of [p.view, p.slides]) {
+    if (!video) continue;
+    if (video.callback != null) video.cancelVideoFrameCallback(video.callback);
+    video.srcObject = null;
+  }
+  p.pc.onconnectionstatechange = p.pc.ontrack = null;
+  p.pc.close();
+  p.back?.stream.getTracks().forEach((t) => t.stop());
+}
 function refresh() {
+  revision++;
+  dirty = true;
   const live = [...people.values()].filter((p) => p.live);
   $('count').textContent = people.size + ' / 4';
   $('waiting').hidden = people.size > 0;
@@ -317,31 +398,60 @@ function refresh() {
   $('live').classList.toggle('on', live.length > 0);
   $('empty').hidden = live.length > 0;
   // Each guest hears the others and the host, never their own input.
-  micBus.disconnect();
+
   for (const p of people.values()) {
-    const connected = p.pc.connectionState === 'connected';
-    p.state.textContent = !connected ? 'Conectando…' : p.live ? 'En escena' : 'En espera';
+    const state = p.pc.connectionState;
+    const connected = state === 'connected';
+    p.state.textContent = connected
+      ? p.live
+        ? 'En escena'
+        : 'En espera'
+      : state === 'failed'
+        ? 'Sin conexión'
+        : state === 'disconnected'
+          ? 'Reconectando…'
+          : 'Conectando…';
+    p.state.classList.toggle('active', connected && !!p.live);
+    p.media.textContent = [p.mic ? 'Micro activo' : 'Micro apagado', p.screen && 'Pantalla']
+      .filter(Boolean)
+      .join(' · ');
+    p.volumeSlider.disabled = !!p.muted;
     p.take.disabled = !connected && !p.live;
     p.take.textContent = p.live ? 'Sacar de escena' : 'Pasar a escena';
     p.mute.textContent = p.muted ? 'Reactivar sonido' : 'Silenciar';
-    p.input.disconnect();
     p.input.gain.value = p.live && !p.muted ? (p.volume ?? 1) : 0;
-    if (p.live) {
-      p.input.connect(program);
-      micBus.connect(p.back);
-      for (const other of live) if (other !== p) p.input.connect(other.back);
+    if (p.routed !== !!p.live) {
+      const route = p.live ? 'connect' : 'disconnect';
+      p.input[route](program);
+      micBus[route](p.back);
+      p.routed = !!p.live;
     }
-    p.signal({ live: !!p.live, muted: !!p.muted });
+    const targets = new Set(p.live ? live.filter((other) => other !== p).map((other) => other.back) : []);
+    for (const old of p.routes) if (!targets.has(old)) p.input.disconnect(old);
+    for (const target of targets) if (!p.routes.has(target)) p.input.connect(target);
+    p.routes = targets;
+    if (p.sentLive !== !!p.live || p.sentMute !== !!p.muted) {
+      p.sentLive = !!p.live;
+      p.sentMute = !!p.muted;
+      p.signal({ live: p.sentLive, muted: p.sentMute });
+    }
+  }
+  if (!sending && live.length) {
+    delivered = 0;
+    measuredAt = performance.now();
+    timer = setInterval(render, 250);
   }
   if (sending && !live.length) {
+    clearInterval(timer);
+    $('rate').textContent = '540p';
     send({ type: 'clear' });
     ctx.clearRect(0, 0, 960, 540);
   }
   sending = !!live.length;
+  render();
 }
-const ctx = $('stage').getContext('2d', { willReadFrequently: true });
-const packet = new Uint8Array(1 + 960 * 540 * 4);
-packet[0] = 1;
+const ctx = $('stage').getContext('2d');
+const jpegTag = Uint8Array.of(3);
 function tile(video, name, x, y, w, h) {
   ctx.fillStyle = '#182331';
   ctx.fillRect(x, y, w, h);
@@ -359,8 +469,31 @@ function tile(video, name, x, y, w, h) {
   ctx.fillText(name, x + 22, y + h - 20, label);
 }
 function render() {
-  if (!sending || ws.readyState !== 1 || ws.bufferedAmount > 128000) return;
+  if (!sending || ws.readyState !== WebSocket.OPEN) return;
+  const now = performance.now();
+  if (now - measuredAt >= 1000) {
+    $('rate').textContent = delivered
+      ? '540p · ' + Math.round((delivered * 1000) / (now - measuredAt)) + ' fps'
+      : busy
+        ? 'Vídeo en pausa'
+        : '540p · Estático';
+    delivered = 0;
+    measuredAt = now;
+  }
+  if (busy || now < nextFrame || ws.bufferedAmount > 128000) return;
   const live = [...people.values()].filter((p) => p.live);
+  const moving = live.some((p) => p.camera || p.screen);
+  if (
+    !dirty &&
+    (!moving ||
+      (!document.hidden &&
+        'requestVideoFrameCallback' in HTMLVideoElement.prototype &&
+        now - lastFrame < 500))
+  )
+    return;
+  nextFrame = Math.max(now - 12, nextFrame) + 1000 / 24;
+  lastFrame = now;
+  dirty = false;
   const slides = live.filter((p) => p.screen);
   ctx.fillStyle = '#0c0d12';
   ctx.fillRect(0, 0, 960, 540);
@@ -377,13 +510,31 @@ function render() {
       tile(p.camera && p.view, p.name, (i % 2) * w, Math.floor(i / 2) * h, w - 2, h - 2),
     );
   }
-  packet.set(ctx.getImageData(0, 0, 960, 540).data, 1);
-  ws.send(packet);
+  const current = revision;
+  busy = true;
+  ctx.canvas.toBlob(
+    async (blob) => {
+      // Resolve the blob before enqueueing it. A pending blob read on the
+      // WebSocket would hold subsequent PCM and control messages behind it.
+      const packet = blob && (await new Blob([jpegTag, blob]).arrayBuffer().catch(() => null));
+      if (!packet || !sending || current !== revision || ws.readyState !== WebSocket.OPEN) {
+        busy = false;
+        dirty = true;
+        return;
+      }
+      ws.send(packet);
+    },
+    'image/jpeg',
+    0.92,
+  );
 }
 
 function announceMedia() {
-  guestPeer?.signal({ media: { cam: !!devices.cam, share: !!devices.share } });
-  const preview = devices.cam || devices.share;
+  guestPeer?.signal({ media: { mic: !!devices.mic, cam: !!devices.cam, share: !!devices.share } });
+  const preview = devices.share || devices.cam;
+  $('pip').hidden = !(devices.share && devices.cam);
+  $('pip').srcObject = $('pip').hidden ? null : devices.cam.stream;
+  for (const kind of ['mic', 'cam', 'share']) $(kind).setAttribute('aria-pressed', String(!!devices[kind]));
   $('self').srcObject = preview?.stream || null;
   $('placeholder').hidden = !!preview;
   $('cam').textContent = devices.cam ? 'Apagar cámara' : 'Activar cámara';
@@ -397,16 +548,28 @@ async function toggle(kind) {
     current.audio?.disconnect();
     current.stream.getTracks().forEach((t) => t.stop());
   } else {
+    const resume = enableAudio();
     const request =
       kind === 'share'
-        ? navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
+        ? navigator.mediaDevices.getDisplayMedia({
+            video: { frameRate: { ideal: 24, max: 24 }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+            audio: true,
+          })
         : navigator.mediaDevices.getUserMedia(
             kind === 'cam'
-              ? { video: { width: { ideal: 1280 }, height: { ideal: 720 } } }
+              ? {
+                  video: { width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 24, max: 24 } },
+                }
               : { audio: { echoCancellation: true, noiseSuppression: true } },
           );
-    await enableAudio();
-    const stream = await request;
+    const [stream] = await Promise.all([request, resume]).catch((error) => {
+      // A permission prompt may resolve after the room or audio context closes.
+      request.then(
+        (media) => media.getTracks().forEach((t) => t.stop()),
+        () => {},
+      );
+      throw error;
+    });
     if (finished) {
       stream.getTracks().forEach((t) => t.stop());
       return;
@@ -421,8 +584,17 @@ async function toggle(kind) {
       if (devices[kind] === entry) action(() => toggle(kind))();
     };
   }
-  if (guestPeer && kind !== 'mic') {
-    await guestPeer[kind].sender.replaceTrack(devices[kind]?.stream.getVideoTracks()[0] || null);
+  if (kind !== 'mic' && guestPeer?.[kind]) {
+    try {
+      await guestPeer[kind].sender.replaceTrack(devices[kind]?.stream.getVideoTracks()[0] || null);
+    } catch (error) {
+      const failed = devices[kind];
+      failed?.audio?.disconnect();
+      failed?.stream.getTracks().forEach((t) => t.stop());
+      delete devices[kind];
+      announceMedia();
+      throw error;
+    }
   }
   announceMedia();
 }
@@ -442,11 +614,20 @@ function createGuest() {
     });
   }
   $('share').disabled = !navigator.mediaDevices?.getDisplayMedia;
+  $('name').onkeydown = (event) => {
+    if (event.key === 'Enter') $('join').click();
+  };
   $('join').onclick = action(async () => {
     const name = $('name').value.trim();
     if (!name) throw Error('Escribe tu nombre antes de entrar.');
-    await enableAudio();
     $('join').disabled = $('name').disabled = true;
+    try {
+      await enableAudio();
+    } catch (error) {
+      $('join').disabled = $('name').disabled = false;
+      throw error;
+    }
+    if (finished) return;
     status('Conectando…');
     const p = (guestPeer = makePeer(send, remote));
     p.pc.ontrack = ({ track }) => {
@@ -455,17 +636,54 @@ function createGuest() {
         p.returnAudio.connect(audio.destination);
       }
     };
+    let attempts = 0;
+    let admission;
+    function showAdmission() {
+      if (!admission || finished) return;
+      const { live, muted } = admission;
+      $('privacy').hidden = $('join').hidden = true;
+      $('guestTitle').textContent = live ? 'Estás en escena' : 'Sala de espera';
+      status(live ? 'En escena' : 'En espera', live);
+      $('hint').textContent = live
+        ? muted
+          ? 'El anfitrión ha silenciado tu audio.'
+          : 'Tu señal está en la escena del anfitrión.'
+        : 'El anfitrión decidirá cuándo darte paso.';
+    }
+    // Only the guest offers. Keep devices and the existing WebSocket throughout
+    // a short ICE outage. Never rejoin a room after a removal or closed socket.
+    async function offer(iceRestart) {
+      await p.pc.setLocalDescription(await p.pc.createOffer({ iceRestart }));
+      send({ sdp: p.pc.localDescription });
+    }
+    function recover() {
+      if (finished || p.pc.connectionState === 'connected') return;
+      if (++attempts > 2) {
+        finish('Conexión interrumpida. Abre la invitación de nuevo o prueba otra red.');
+        return;
+      }
+      if (p.pc.signalingState === 'stable')
+        offer(true).catch(() => notice('No se pudo renovar la conexión.'));
+      p.retry = setTimeout(recover, 10000);
+    }
     p.pc.onconnectionstatechange = () => {
-      if (p.pc.connectionState === 'failed') notice('No se pudo establecer WebRTC. Prueba desde otra red.');
+      const state = p.pc.connectionState;
+      if (state === 'connected') {
+        attempts = 0;
+        clearTimeout(p.retry);
+        p.retry = null;
+        showAdmission();
+      } else if ((state === 'failed' || state === 'disconnected') && !p.retry) {
+        status('Reconectando…');
+        $('guestTitle').textContent = 'Conexión interrumpida';
+        $('hint').textContent = 'Intentando recuperar la señal…';
+        p.retry = setTimeout(recover, state === 'failed' ? 200 : 3000);
+      }
     };
     connect('/join', { key, name }, (msg) => {
       if (typeof msg.live === 'boolean') {
-        status(msg.live ? 'En escena' : 'En espera', msg.live);
-        $('hint').textContent = msg.live
-          ? msg.muted
-            ? 'El anfitrión ha silenciado tu audio.'
-            : 'Tu señal está en la escena del anfitrión.'
-          : 'El anfitrión decidirá cuándo darte paso.';
+        admission = msg;
+        if (p.pc.connectionState === 'connected') showAdmission();
       } else p.receive(msg);
     });
     const auth = ws.onopen;
@@ -477,8 +695,7 @@ function createGuest() {
         });
       }
       p.pc.addTransceiver(micBus.stream.getAudioTracks()[0], { direction: 'sendrecv' });
-      await p.pc.setLocalDescription(await p.pc.createOffer());
-      send({ sdp: p.pc.localDescription });
+      await offer(false);
       announceMedia();
     });
   });
@@ -486,7 +703,13 @@ function createGuest() {
 if (!key || !/^[a-f0-9]{48}$/.test(key)) {
   status('Falta el enlace');
   notice('Usa el enlace privado que te ha enviado el anfitrión.');
-} else if (!window.isSecureContext || !window.RTCPeerConnection || !window.AudioContext) {
+} else if (
+  !window.isSecureContext ||
+  !window.RTCPeerConnection ||
+  !window.AudioContext ||
+  !navigator.mediaDevices?.getUserMedia ||
+  (director && !window.AudioWorkletNode)
+) {
   status('Navegador no compatible');
   notice('Abre el enlace HTTPS en un navegador actualizado.');
 } else if (director) createHost();

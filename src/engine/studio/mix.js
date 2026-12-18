@@ -11,7 +11,9 @@ class ProgramAudio extends AudioWorkletProcessor {
     const channels = inputs[0];
     if (!channels.length) return true;
     for (let i = 0; i < channels[0].length; i++) {
-      const sample = channels.reduce((sum, channel) => sum + channel[i], 0) / channels.length;
+      let sample = channels[0][i];
+      for (let ch = 1; ch < channels.length; ch++) sample += channels[ch][i];
+      sample /= channels.length;
       this.view.setInt16(1 + 2 * this.offset++, Math.max(-1, Math.min(1, sample)) * 32767, true);
       if (this.offset === 960) {
         this.port.postMessage(this.block);

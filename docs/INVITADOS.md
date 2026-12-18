@@ -4,13 +4,21 @@ La fuente **Estudio de invitados** añade a la escena una composición WebRTC co
 
 ## Primera prueba
 
-1. En la aplicación abre **Fuentes → + → Estudio de invitados**. Mantén el panel abierto y visible en Chrome o Edge. Puedes volver a abrirlo con las propiedades de la fuente si cierras la pestaña.
+1. En la aplicación abre **Fuentes → + → Estudio de invitados**. El panel se abre en el navegador predeterminado. Para las pruebas usamos Chrome. Mantén esa pestaña abierta y visible. Puedes volver a abrirlo con las propiedades de la fuente si cierras la pestaña.
 2. Pulsa **Copiar enlace**. El enlace inicial solo funciona en el mismo ordenador. Para ensayar, ábrelo en otra ventana. Comparte únicamente la invitación, nunca la URL privada de control.
 3. Escribe un nombre, activa los dispositivos que quieras y pulsa **Entrar en la sala de espera**. El navegador pedirá los permisos. Al compartir una pestaña, puedes incluir su audio si el navegador ofrece la opción.
 4. En el panel, comprueba la miniatura y pulsa **Pasar a escena**. La imagen y el audio entran en la mezcla al pasar a escena. Si ya estás emitiendo o grabando esa escena, se verán y oirán de inmediato. El estudio no arranca la emisión por su cuenta.
 5. Prueba el volumen individual, **Silenciar**, **Sacar de escena** y **Expulsar**. Sacar de escena devuelve a la sala de espera. Expulsar también invalida la invitación anterior. Para invalidar un enlace sin desconectar a nadie usa **Renovar enlace**.
 
 Al compartir pantalla, el estudio coloca las cámaras a la derecha. Sin pantalla compartida, usa una cuadrícula. Puedes mover y redimensionar la fuente como cualquier otra captura.
+
+## Rendimiento y recuperación
+
+El indicador junto a la escena cuenta los fotogramas que la aplicación confirma por segundo. Con la escena vacía se detiene el envío. Si solo quedan nombres sin cámara ni pantalla, el panel conserva la última composición y muestra **Estático**. El invitado puede comprobar su cámara en una miniatura mientras comparte pantalla.
+
+El panel usa el reloj de audio para actualizar la escena y tiene un temporizador de respaldo. El navegador o el sistema pueden suspender una pestaña oculta. El trayecto local entre el panel y la aplicación usa JPEG con calidad 0,92 y un solo fotograma pendiente. La compresión tiene pérdida. El audio viaja en bloques PCM de 20 ms.
+
+Ante un corte de WebRTC, el invitado intenta renovar la conexión hasta dos veces mientras siga abierta la señalización. Si el anfitrión detecta un fallo definitivo, devuelve al invitado a la sala de espera. Tras recuperar la conexión hay que darle paso otra vez. Si se cierra la sesión, hace falta abrir una invitación vigente.
 
 ## Audio y retorno
 
@@ -46,4 +54,4 @@ $env:NODE_PATH = "$PWD/target/studio-test/node_modules"
 node scripts/test-guest-studio.cjs
 ```
 
-La prueba usa dos navegadores invitados con medios sintéticos. Comprueba la sala de espera, admisión, pantalla, silenciamiento, expulsión, renovación, cierre y el contenido de la grabación con FFmpeg. No necesita conectarse a una plataforma ni abrir un túnel. Las variables `STUDIO_APP` y `FFMPEG` permiten elegir otros ejecutables.
+La prueba usa dos invitados con medios sintéticos. Define la variable de entorno `STUDIO_FOUR=1` para probar cuatro. El ensayo simula un fallo de conexión, comprueba la renegociación WebRTC y mide los bytes de vídeo entre el navegador y la aplicación. También revisa el ancho de la interfaz a 375 píxeles. Comprueba la sala de espera, admisión, pantalla, silenciamiento, expulsión, renovación, cierre y el contenido de la grabación con FFmpeg. No necesita conectarse a una plataforma ni abrir un túnel. Las variables `STUDIO_APP` y `FFMPEG` permiten elegir otros ejecutables.
