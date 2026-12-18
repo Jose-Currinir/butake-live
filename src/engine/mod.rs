@@ -21,6 +21,7 @@ pub mod recorder;
 pub mod rtmp;
 #[cfg_attr(windows, path = "windows/segment.rs")]
 pub mod segment;
+pub mod studio;
 pub mod sys;
 #[cfg_attr(windows, path = "windows/video_encoder.rs")]
 pub mod video_encoder;
@@ -49,6 +50,7 @@ pub fn start_capture(
     video: &VideoSettings,
     control: Option<Arc<media::VideoControl>>,
     consuming: &Arc<AtomicBool>,
+    mixer: &audio::Mixer,
 ) -> Arc<dyn Any + Send + Sync> {
     use devices::{AvCapture, ScreenCapture, ScreenTarget};
     match key {
@@ -66,6 +68,7 @@ pub fn start_capture(
         CaptureKey::Video(path) => {
             Arc::new(media::VideoPlayer::start(path, slot, control.unwrap_or_default(), consuming.clone(), video.fps))
         }
+        CaptureKey::GuestStudio => Arc::new(studio::Studio::new(slot, mixer)),
         CaptureKey::Browser(source) => Arc::new(browser::BrowserCapture::start(source, slot, consuming.clone())),
     }
 }

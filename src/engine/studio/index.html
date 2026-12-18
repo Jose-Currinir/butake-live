@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="es">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <title>Estudio de invitados</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font:
+        15px/1.5 system-ui,
+        sans-serif;
+      color: #f3f4fb;
+      background: #0c0d12;
+      --mint: #73ebc0;
+      --edge: #30323d;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: auto;
+      max-width: 1440px;
+      padding: 0 4% 32px;
+    }
+    header,
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    header {
+      padding: 22px 0;
+      border-bottom: 1px solid var(--edge);
+      margin-bottom: 30px;
+    }
+    mark {
+      background: var(--mint);
+      color: #10271e;
+      font-weight: 900;
+      letter-spacing: -2px;
+      border-radius: 11px;
+      padding: 6px 11px;
+      font-size: 18px;
+    }
+    h1,
+    h2,
+    p {
+      margin: 0;
+    }
+    h1 {
+      font-size: 21px;
+      letter-spacing: -0.65px;
+    }
+    h2 {
+      font-size: 17px;
+    }
+    p,
+    small {
+      color: #acafbf;
+    }
+    small {
+      font-size: 13px;
+      display: block;
+    }
+    .grow {
+      flex: 1;
+    }
+    .pill {
+      background: #24252f;
+      color: #ccd1e5;
+      font-size: 13px;
+      border-radius: 20px;
+      padding: 6px 12px;
+    }
+    .on {
+      color: var(--mint);
+      background: #14392f;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(320px, 345px);
+      gap: 24px;
+      align-items: start;
+    }
+    .stack {
+      display: grid;
+      gap: 16px;
+      min-width: 0;
+    }
+    .card {
+      border: 1px solid var(--edge);
+      background: #16171f;
+      border-radius: 18px;
+      padding: 20px;
+      min-width: 0;
+    }
+    button,
+    input {
+      font: inherit;
+      font-weight: 550;
+      border: 1px solid #383a48;
+      border-radius: 10px;
+      background: #262835;
+      padding: 9px 14px;
+      color: inherit;
+    }
+    button {
+      cursor: pointer;
+    }
+    button:hover:enabled {
+      filter: brightness(1.18);
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    .primary {
+      background: var(--mint);
+      border-color: transparent;
+      color: #0a271e;
+    }
+    .danger {
+      color: #ff939b;
+      background: #321e29;
+    }
+    input {
+      background: #101118;
+      width: 100%;
+    }
+    button:focus-visible,
+    input:focus-visible {
+      outline: 3px solid #85a7ff;
+    }
+    .stage {
+      position: relative;
+      background: radial-gradient(ellipse at top, #202633, #101117);
+      border: 1px solid var(--edge);
+      border-radius: 18px;
+      overflow: hidden;
+      aspect-ratio: 16/9;
+    }
+    .stage canvas,
+    .stage video {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+    .center {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-content: center;
+      text-align: center;
+      gap: 8px;
+      padding: 12px;
+      pointer-events: none;
+    }
+    #people {
+      display: grid;
+      gap: 12px;
+    }
+    .person {
+      padding-top: 16px;
+      border-top: 1px solid var(--edge);
+      display: grid;
+      gap: 12px;
+    }
+    .person video {
+      width: 96px;
+      aspect-ratio: 16/9;
+      background: #0a0b10;
+      border-radius: 8px;
+    }
+    .person strong {
+      overflow-wrap: anywhere;
+    }
+    .person button {
+      font-size: 13px;
+      padding: 7px 9px;
+    }
+    .person .row {
+      gap: 7px;
+    }
+    .person .grow {
+      min-width: 84px;
+    }
+    .person video {
+      width: 83px;
+    }
+    .person input {
+      padding: 0;
+      accent-color: var(--mint);
+      margin: 4px 0;
+    }
+    #notice {
+      color: #ffcf83;
+      overflow-wrap: anywhere;
+      margin: 12px 0;
+    }
+    #link {
+      font: 13px monospace;
+    }
+    #return {
+      display: none;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    @media (max-width: 840px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+      header {
+        margin-bottom: 14px;
+      }
+      .card {
+        padding: 16px;
+      }
+      h1 {
+        font-size: 18px;
+      }
+    }
+  </style>
+  <header>
+    <mark>▮▮▮</mark>
+    <h1 class="grow">Estudio de invitados</h1>
+    <span class="pill" id="status" role="status">Conectando…</span
+    ><button id="exit" class="danger" hidden>Salir</button>
+  </header>
+  <p id="notice" role="alert"></p>
+  <main class="grid" id="host" hidden>
+    <section class="stack">
+      <div class="row">
+        <h2 class="grow">Salida a la escena</h2>
+        <span id="live" class="pill">Sin invitados</span>
+      </div>
+      <div class="stage">
+        <canvas id="stage" width="960" height="540"></canvas>
+        <div class="center" id="empty">
+          <h2>Tu escena está lista</h2>
+          <p>Añade a alguien desde la sala de espera.</p>
+        </div>
+      </div>
+      <div class="row">
+        <button id="listen">Escuchar invitados</button><button id="talk">Hablar con invitados</button>
+      </div>
+      <small
+        >Usa auriculares y evita capturar el audio de este navegador por duplicado. El micrófono de este panel
+        solo llega a los invitados en escena. Mantén la pestaña visible.</small
+      >
+      <div class="card stack">
+        <h2>Invitación privada</h2>
+        <p id="scope">
+          Enlace de prueba para este equipo. Para invitar por Internet, abre un túnel temporal con
+          cloudflared. Solo comparte el enlace de este cuadro.
+        </p>
+        <div class="row">
+          <input id="link" class="grow" aria-label="Enlace de invitación" readonly /><button
+            class="primary"
+            id="copy"
+            disabled
+          >
+            Copiar enlace
+          </button>
+        </div>
+        <div class="row">
+          <button id="public" disabled>Invitar por Internet</button
+          ><button id="renew" disabled>Renovar enlace</button>
+        </div>
+        <small
+          >Renovar invalida el enlace anterior. Expulsar también renueva el enlace. Los demás participantes
+          siguen conectados.</small
+        >
+      </div>
+    </section>
+    <aside class="card stack">
+      <div class="row">
+        <h2 class="grow">Participantes</h2>
+        <span class="pill" id="count">0 / 4</span>
+      </div>
+      <p id="waiting">
+        Los invitados aparecerán aquí. Su cámara y sonido solo entran en la mezcla cuando los pasas a escena.
+      </p>
+      <div id="people"></div>
+    </aside>
+  </main>
+  <main id="guest" class="grid" hidden>
+    <section class="stack">
+      <div class="stage">
+        <video id="self" autoplay muted playsinline></video>
+        <div id="placeholder" class="center">
+          <h2>Prepara tu entrada</h2>
+          <p>Activa tu cámara o comparte una pantalla.</p>
+        </div>
+      </div>
+      <div class="row">
+        <button id="cam">Activar cámara</button><button id="mic">Activar micrófono</button
+        ><button id="share">Compartir pantalla</button>
+      </div>
+      <small
+        >Al compartir pantalla puedes incluir el sonido de la pestaña si tu navegador lo permite. Usa
+        auriculares.</small
+      >
+    </section>
+    <aside class="card stack">
+      <h2>Entrar al estudio</h2>
+      <label
+        >Tu nombre<input id="name" maxlength="32" autocomplete="nickname" placeholder="Nombre en pantalla"
+      /></label>
+      <p>
+        El anfitrión verá tu previsualización y podrá añadirte al directo. La conexión WebRTC puede revelar tu
+        IP al anfitrión.
+      </p>
+      <button id="join" class="primary">Entrar en la sala de espera</button
+      ><small id="hint">La cámara y el micrófono empiezan apagados.</small>
+    </aside>
+  </main>
+  <script src="/studio.js" defer></script>
+</html>

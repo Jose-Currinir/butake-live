@@ -45,6 +45,7 @@ pub enum CaptureKey {
     Video(String),
     /// Página web: las fuentes con la misma URL, tamaño, fps y CSS comparten página.
     Browser(BrowserSource),
+    GuestStudio,
 }
 
 impl CaptureKey {
@@ -56,6 +57,7 @@ impl CaptureKey {
             SourceKind::Window { window_id, .. } => Some(CaptureKey::Window(*window_id)),
             SourceKind::Camera { device_id } => Some(CaptureKey::Camera(device_id.clone())),
             SourceKind::Video { path, .. } => Some(CaptureKey::Video(path.clone())),
+            SourceKind::GuestStudio => Some(CaptureKey::GuestStudio),
             SourceKind::Browser(browser) => Some(CaptureKey::Browser(browser.clone())),
             _ => None,
         }
@@ -99,6 +101,11 @@ impl FrameSlot {
         }
         self.last_standby_ns.store(now, Ordering::Relaxed);
         true
+    }
+
+    pub fn clear(&self) {
+        self.frame.lock().take();
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn publish(&self, frame: PixelBuffer) {

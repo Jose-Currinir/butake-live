@@ -935,6 +935,8 @@ pub enum SourceKind {
     ChatFeed(ChatFeed),
     /// Página web (overlays, alertas). Sólo se carga mientras se ve.
     Browser(BrowserSource),
+    /// Solo persiste el tipo de fuente, nunca los enlaces privados de la sesión.
+    GuestStudio,
     /// Suscripciones y regalos de Twitch: sólo salen en la emisión de Twitch.
     TwitchAlerts(TwitchAlertStyle),
 }
@@ -1352,6 +1354,7 @@ impl SourceKind {
                 | SourceKind::Camera { .. }
                 | SourceKind::Image { .. }
                 | SourceKind::Video { .. }
+                | SourceKind::GuestStudio
                 | SourceKind::Browser(_)
         )
     }
@@ -1373,6 +1376,7 @@ impl SourceKind {
             SourceKind::Countdown(_) => tr("Cuenta atrás", "Countdown"),
             SourceKind::Chat(_) => tr("Chat individual", "Chat message"),
             SourceKind::ChatFeed(_) => "Chat",
+            SourceKind::GuestStudio => tr("Invitados", "Guests"),
             SourceKind::Browser(_) => tr("Navegador", "Browser"),
             SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
         }

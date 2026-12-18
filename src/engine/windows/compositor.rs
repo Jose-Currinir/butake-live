@@ -356,6 +356,7 @@ impl Compositor {
                 | SourceKind::Window { .. }
                 | SourceKind::Camera { .. }
                 | SourceKind::Video { .. }
+                | SourceKind::GuestStudio
                 | SourceKind::Browser(_) => {
                     frame_for(index).map(|s| (Content::Frame(s.frame), s.person))
                 }

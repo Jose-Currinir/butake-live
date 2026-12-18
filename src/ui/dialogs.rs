@@ -39,6 +39,7 @@ pub enum NewSource {
     Countdown,
     ChatFeed,
     Chat,
+    Guests,
     Browser,
     TwitchAlerts,
 }
@@ -81,6 +82,19 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         // Se ve al elegir un mensaje en el panel de chat.
         NewSource::Chat => {
             m.add_source(tr("Chat individual", "Chat message").into(), SourceKind::Chat(Default::default()), cx);
+        }
+        NewSource::Guests => {
+            let existing = m.config.active_scene().sources.iter().find(|s| s.kind == SourceKind::GuestStudio).map(|s| s.id);
+            if let Some(id) = existing {
+                m.change_source(id, cx, |s| {
+                    let changed = !s.visible;
+                    s.visible = true;
+                    changed
+                });
+            } else {
+                m.add_source(tr("Invitados", "Guests").into(), SourceKind::GuestStudio, cx);
+            }
+            open_guests(m, window, cx);
         }
         NewSource::Browser => {
             // La página, del tamaño del lienzo que se edita.
@@ -1847,9 +1861,20 @@ impl Render for SourceEditor {
     }
 }
 
+fn open_guests(m: &MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    match m.engine.guest_studio() {
+        Ok(url) => cx.open_url(&url),
+        Err(e) => window.push_notification(Notification::warning(e.to_string()), cx),
+    }
+}
+
 pub fn edit_source(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Context<MainView>) {
     let main = cx.entity().downgrade();
     let Some(source) = m.source(id) else { return };
+    if source.kind == SourceKind::GuestStudio {
+        open_guests(m, window, cx);
+        return;
+    }
     let title = format!("{} · {}", source.kind.type_label(), source.name);
     let entity = cx.new(|cx| SourceEditor::new(m, id, source, main, window, cx));
     // Cacheado: la capa de diálogos se rehace con cada frame del preview.

@@ -7,6 +7,7 @@
 //! [--measure-metal] tiempo GPU acumulado en ns y número de previews escalados.
 //! [--image RUTA] añade un logo, [--cover] tapa el vídeo, [--reveal] quita la cartela a mitad, [--browser-adaptive] espacia capturas.
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
+//! [--guests] abre la sala local, imprime la URL privada y silencia el tono sintético.
 //! [--benchmark-report RUTA.json] mide una grabación animada en H.264 o con --av1 en Windows.
 //! [--no-record] solo emite, sin grabar. [--no-preview] no dibuja el preview (para medir consumo).
 
@@ -139,6 +140,9 @@ pub fn run(args: &[String]) -> i32 {
         (src.x, src.y, src.w, src.h) = (320.0, 240.0, 900.0, 440.0);
         scene.sources.push(src);
     }
+    if flag(args, "--guests") {
+        scene.sources.push(Source::new("Invitados", SourceKind::GuestStudio, canvas));
+    }
     if flag(args, "--camera") {
         let device_id = arg_value(args, "--camera-id").unwrap_or_default();
         scene.sources.push(Source::new("Cámara", SourceKind::Camera { device_id }, canvas));
@@ -252,6 +256,12 @@ pub fn run(args: &[String]) -> i32 {
         if config.vertical.enabled && flag(args, "--preview-vertical") { crate::config::Canvas::Vertical } else { crate::config::Canvas::Main };
 
     let (engine, _preview_rx) = Engine::new(&config);
+    if flag(args, "--guests") {
+        match engine.guest_studio() {
+            Ok(url) => println!("STUDIO {url}"),
+            Err(e) => { eprintln!("FALLO: {e}"); return 1; }
+        }
+    }
     engine.set_transition(config.transition);
     let preview = !flag(args, "--no-preview");
     let canvases = [preview_canvas];
@@ -277,7 +287,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     // Señal de audio de prueba: tono de 440 Hz.
     let mic = engine.mixer().mic.clone();
-    let tone = !config.audio.mic_enabled && arg_value(args, "--video").is_none();
+    let tone = !flag(args, "--guests") && !config.audio.mic_enabled && arg_value(args, "--video").is_none();
     std::thread::spawn(move || {
         if !tone {
             return;

@@ -495,7 +495,7 @@ impl Inner {
             if entry._session.downcast_ref::<Reopening>().is_none() {
                 return;
             }
-            entry._session = super::start_capture(&key, entry.slot.clone(), &video, entry.video.clone(), &inner.consuming);
+            entry._session = super::start_capture(&key, entry.slot.clone(), &video, entry.video.clone(), &inner.consuming, &inner.mixer);
         });
     }
 
@@ -550,7 +550,7 @@ impl Inner {
                 self.mixer.add_input(&control.audio);
                 control
             });
-            let session = super::start_capture(&key, slot.clone(), &video, control.clone(), &self.consuming);
+            let session = super::start_capture(&key, slot.clone(), &video, control.clone(), &self.consuming, &self.mixer);
             captures.insert(key, CaptureEntry { slot, video: control, segmenter: None, _session: session });
         }
         for (key, entry) in captures.iter_mut() {
@@ -918,6 +918,8 @@ impl Engine {
             .filter(|s| shown(s, vertical))
             .filter_map(|source| {
                 let key = CaptureKey::for_source(&source.kind)?;
+                // An empty guest lobby intentionally leaves the scene underneath visible.
+                if key == CaptureKey::GuestStudio { return None; }
                 let health = match captures.get(&key).and_then(|entry| entry.slot.get()) {
                     None => FrameHealth::Missing,
                     // Una página puede ser transparente a propósito.
@@ -941,6 +943,14 @@ impl Engine {
             let SourceKind::Video { path, .. } = &source.kind else { return None };
             Some(slots.get(&CaptureKey::Video(path.clone())).map_or(0, |s| s.raw.generation()))
         }).collect()
+    }
+
+    pub fn guest_studio(&self) -> anyhow::Result<String> {
+        let session = self.inner.captures.lock().get(&CaptureKey::GuestStudio)
+            .map(|entry| entry._session.clone());
+        let studio = session.as_ref().and_then(|s| s.downcast_ref::<super::studio::Studio>())
+            .ok_or_else(|| anyhow::anyhow!(tr("Activa la fuente de invitados primero", "Show the guest source first")))?;
+        studio.open()
     }
 
     // ----- preview -----

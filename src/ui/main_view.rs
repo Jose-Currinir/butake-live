@@ -3310,6 +3310,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::Countdown(_) => AppIcon::Timer.icon(),
         SourceKind::Chat(_) => AppIcon::MessageSquare.icon(),
         SourceKind::ChatFeed(_) => AppIcon::MessagesSquare.icon(),
+        SourceKind::GuestStudio => AppIcon::Users.icon(),
         SourceKind::Browser(_) => lucide("globe"),
         SourceKind::TwitchAlerts(_) => super::twitch_glyph(),
     }
@@ -3389,6 +3390,7 @@ impl Dock {
                 };
                 menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
                     .item(item(tr("Captura de ventana", "Window capture"), AppIcon::Window.icon(), dialogs::NewSource::Window))
+                    .item(item(tr("Estudio de invitados", "Guest studio"), AppIcon::Users.icon(), dialogs::NewSource::Guests))
                     .item(item(tr("Cámara", "Camera"), AppIcon::Camera.icon(), dialogs::NewSource::Camera))
                     .separator()
                     .item(item(tr("Imagen", "Image"), AppIcon::Image.icon(), dialogs::NewSource::Image))
