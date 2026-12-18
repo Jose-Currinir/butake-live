@@ -7,6 +7,7 @@
 //! [--measure-metal] tiempo GPU acumulado en ns y número de previews escalados.
 //! [--image RUTA] añade un logo, [--cover] tapa el vídeo, [--reveal] quita la cartela a mitad, [--browser-adaptive] espacia capturas.
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
+//! [--benchmark-report RUTA.json] mide una grabación animada en H.264 o con --av1 en Windows.
 //! [--no-record] solo emite, sin grabar. [--no-preview] no dibuja el preview (para medir consumo).
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
@@ -46,6 +47,10 @@ pub fn run(args: &[String]) -> i32 {
     if flag(args, "--software") {
         config.output.encoder = EncoderKind::H264Software;
     }
+    let report = arg_value(args, "--benchmark-report");
+    if report.is_some() {
+        config.output.record_codec = crate::config::RecordCodec::H264;
+    }
     #[cfg(windows)]
     if flag(args, "--av1") {
         config.output.encoder = EncoderKind::Av1Hardware;
@@ -59,6 +64,7 @@ pub fn run(args: &[String]) -> i32 {
     scene.sources.push(Source::new("Fondo", SourceKind::Color { rgb: 0x1E3A8A }, canvas));
     let mut bar = Source::new("Barra", SourceKind::Color { rgb: 0xFF0000 }, canvas);
     (bar.x, bar.y, bar.w, bar.h) = (0.0, 0.0, 200.0, 200.0);
+    let bar_id = bar.id;
     scene.sources.push(bar);
     let text = SourceKind::Text { text: "Midulive selftest".into(), size: 96.0, rgb: 0xFFFFFF };
     scene.sources.push(Source::new("Texto", text, canvas));
@@ -223,7 +229,9 @@ pub fn run(args: &[String]) -> i32 {
 
     let (engine, _preview_rx) = Engine::new(&config);
     engine.set_transition(config.transition);
-    engine.set_preview_canvases(&[preview_canvas]);
+    let preview = !flag(args, "--no-preview");
+    let canvases = [preview_canvas];
+    engine.set_preview_canvases(if preview { &canvases } else { &[] });
     let size = config.canvas_size(preview_canvas);
     engine.set_preview_size(preview_canvas, size.0, size.1);
     if let Some(ms) = chat_ms.filter(|ms| *ms > 0) {
@@ -262,7 +270,6 @@ pub fn run(args: &[String]) -> i32 {
     });
 
     // Con el preview ya a la vista, como en la app (salvo con --no-preview).
-    let preview = !args.iter().any(|a| a == "--no-preview");
     if preview {
         engine.preview_seen();
     }
@@ -298,10 +305,15 @@ pub fn run(args: &[String]) -> i32 {
     }
     let resync = flag(args, "--resync");
     let transition = flag(args, "--transition");
-    #[cfg(target_os = "macos")]
+    let mut samples = Vec::new();
     let start = std::time::Instant::now();
     for i in 0..secs {
-        for _ in 0..10 {
+        for tick in 0..10 {
+            if report.is_some() {
+                let phase = ((10 * i + tick) % 40) as f32 / 20.0;
+                let x = (width as f32 - 200.0) * (1.0 - (phase - 1.0).abs());
+                engine.set_source_geometry(bar_id, crate::config::Canvas::Main, (x, 100.0, 200.0, 200.0), Default::default());
+            }
             // Mantiene vivo el preview (en la app lo marca la ventana al pintarse).
             if preview {
                 engine.preview_seen();
@@ -358,6 +370,18 @@ pub fn run(args: &[String]) -> i32 {
             println!("metal t={:.6} ns={} previews={}", start.elapsed().as_secs_f64(), METAL_NS.load(Relaxed), SCALED_PREVIEWS.load(Relaxed));
         }
         let s = engine.stats();
+        if report.is_some() {
+            let encoder = s.encoders.first();
+            samples.push(serde_json::json!({
+                "elapsed_s": start.elapsed().as_secs_f64(),
+                "render_fps": s.render_fps, "encoded": s.frames_encoded,
+                "failed": s.frames_failed, "lagged": s.frames_lagged,
+                "cpu_percent": s.cpu_percent, "memory_mb": s.mem_mb,
+                "gpu_percent": s.gpu.utilization, "renderer": format!("{:?}", s.gpu.renderer),
+                "codec": encoder.map(|e| e.kind.codec_name()),
+                "hardware": encoder.and_then(|e| e.hardware),
+            }));
+        }
         let levels = engine.levels();
         println!(
             "t={}s audio: mic={:.3}{} sistema={:.3}{}",
@@ -383,8 +407,8 @@ pub fn run(args: &[String]) -> i32 {
             println!("t={}s lienzos={:?}", i + 1, s.bitrates.iter().map(|b| b.canvas).collect::<Vec<_>>());
         }
     }
-    let preview = engine.preview_frame(preview_canvas).map(|p| (p.width(), p.height()));
-    println!("preview={preview:?} bitrates={:?}", engine.stats().bitrates);
+    let preview_size = engine.preview_frame(preview_canvas).map(|p| (p.width(), p.height()));
+    println!("preview={preview_size:?} bitrates={:?}", engine.stats().bitrates);
     let health = engine.frame_health(&config.scenes[0]);
     println!("estado de las fuentes: {health:?}");
     if let Some(path) = &snapshot {
@@ -399,6 +423,18 @@ pub fn run(args: &[String]) -> i32 {
     if let Some(err) = s.record_error {
         eprintln!("FALLO grabación: {err}");
         return 1;
+    }
+    if let Some(report) = report {
+        let bytes = path.as_ref().and_then(|p| p.metadata().ok()).map_or(0, |m| m.len());
+        let data = serde_json::json!({
+            "width": width, "height": height, "target_fps": fps,
+            "preview": preview, "preview_size": preview_size,
+            "record_bytes": bytes, "samples": samples,
+        });
+        if let Err(e) = std::fs::write(report, serde_json::to_vec_pretty(&data).unwrap()) {
+            eprintln!("FALLO informe: {e}");
+            return 1;
+        }
     }
     if let Some(path) = path {
         println!("ARCHIVO {}", path.display());
