@@ -6,6 +6,13 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: 'Comparar dos paquetes de esta rama. ID de artefacto y SHA256 separados por dos puntos'
+        type: string
+      candidate:
+        description: 'Segundo paquete para comparar (ID:SHA256). Sin paquetes se ejecuta la CI habitual'
+        type: string
 
 permissions:
   contents: read
@@ -15,7 +22,57 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  compare:
+    if: inputs.baseline || inputs.candidate
+    permissions:
+      contents: read
+      actions: read
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verificar paquetes de esta rama
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE: ${{ inputs.baseline }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          foreach ($label in 'BASELINE','CANDIDATE') {
+            $spec = [Environment]::GetEnvironmentVariable($label)
+            if ($spec -notmatch '^(\d+):([a-fA-F0-9]{64})$') { throw "Falta ID:SHA256 de $label" }
+            $id, $hash = $Matches[1], $Matches[2]
+            $url = "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$id"
+            $artifact = gh api $url | ConvertFrom-Json
+            if ($artifact.name -ne 'midulive-windows' -or $artifact.workflow_run.head_branch -ne $env:GITHUB_REF_NAME -or
+                $artifact.workflow_run.head_repository_id -ne $env:GITHUB_REPOSITORY_ID) { throw "Origen incorrecto de $id" }
+            Invoke-WebRequest "https://api.github.com/$url/zip" -Headers @{Authorization="Bearer $env:GH_TOKEN"} -OutFile "$label.zip"
+            if ((Get-FileHash "$label.zip" -Algorithm SHA256).Hash -ne $hash) { throw "SHA256 incorrecto de $id" }
+            Expand-Archive "$label.zip" -DestinationPath $label
+            "$label $id $($artifact.workflow_run.head_sha)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
+      - name: Comparar en orden ABBA
+        run: |
+          python -m pip install --only-binary=:all: --no-deps imageio-ffmpeg==0.6.0
+          if ($LASTEXITCODE) { throw 'No se pudo instalar FFmpeg' }
+          $ffmpeg = python -c "import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())"
+          New-Item -ItemType Directory -Force target/release,results
+          $n = 0
+          foreach ($label in 'BASELINE','CANDIDATE','CANDIDATE','BASELINE') {
+            $n++
+            Copy-Item "$label/target/release/midulive.exe" target/release -Force
+            "## $n $label" | Add-Content $env:GITHUB_STEP_SUMMARY
+            ./scripts/benchmark-windows.ps1 -MultiSource -Seconds 12 -FFmpeg $ffmpeg
+            Move-Item dist/performance "results/$n-$label"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-comparison
+          path: results
+
   build:
+    if: "!inputs.baseline && !inputs.candidate"
     runs-on: windows-latest
     timeout-minutes: 90
     env:
