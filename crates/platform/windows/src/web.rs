@@ -466,8 +466,10 @@ mod tests {
     fn draws_a_page_with_transparency() {
         let _device = crate::d3d::device_test_lock();
         let dir = std::env::temp_dir().join(format!("midulive-web-test-{}", std::process::id()));
+        // Cold WebView2 profile creation can exceed 20 s on hosted Windows runners.
+        // Keep the navigation and frame deadlines separate from startup.
         let page =
-            WebPage::open(200, 100, &dir, None, Duration::from_secs(20)).expect("WebView2 opens");
+            WebPage::open(200, 100, &dir, None, Duration::from_secs(90)).expect("WebView2 opens");
         // Red on the left half, transparent on the right.
         page.navigate(
             "data:text/html,<style>html,body{margin:0;background:transparent}\
