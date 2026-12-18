@@ -110,7 +110,6 @@ fn section_lead(ix: usize) -> &'static str {
         0 => tr("Adónde va el directo y con qué clave.", "Where your stream goes, and with which key."),
         1 => tr("Cómo se codifican el vídeo y el audio de la emisión.", "How the stream's video and audio are encoded."),
         2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
-        3 if cfg!(windows) => tr("Micrófono y sonido del equipo.", "Microphone and computer sound."),
         3 => tr("Micrófono y sonido del Mac.", "Microphone and Mac sound."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
         _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
@@ -475,7 +474,7 @@ fn choice<T: Clone + PartialEq + 'static>(
 #[cfg_attr(not(windows), allow(dead_code))]
 fn gpu_group(main: &Entity<MainView>, chosen: &str, renderer: &crate::engine::gpu::Renderer, cx: &App) -> Div {
     #[cfg(windows)]
-    let adapters = crate::engine::devices::gpu_adapters();
+    let adapters = ::platform::d3d::adapters();
     #[cfg(not(windows))]
     let adapters: Vec<String> = Vec::new();
     let mut options: Vec<(String, String)> = vec![(tr("Automática (la que elija Windows)", "Automatic (Windows decides)").into(), String::new())];
@@ -665,40 +664,22 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
         ),
     });
     let hint = |text: &'static str| div().text_xs().text_color(theme.muted_foreground).child(text);
-    let enhanced = dest.enhanced;
     v_flex()
         .gap_1p5()
         .pt_1()
         .child(
-            v_flex().gap_1p5().child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().text_sm().child("Enhanced Broadcasting"))
-                    .child(
-                        Switch::new(("enhanced", ix))
-                            .small()
-                            .checked(dest.enhanced)
-                            .on_change(set_twitch(&main, id, TwitchOption::Enhanced)),
-                    ),
-            )
-            .child(hint(if cfg!(windows) {
-                tr(
-                    "Midulive codifica aquí las calidades que pide Twitch (en la tarjeta gráfica) y las envía juntas: \
-                     tus espectadores eligen calidad sin depender de la transcodificación de Twitch. Twitch decide las \
-                     calidades según tu tarjeta (mejor con NVIDIA).",
-                    "Midulive encodes the qualities Twitch asks for here (on the graphics card) and sends them \
-                     together: your viewers pick a quality without relying on Twitch transcoding. Twitch picks the \
-                     qualities from your card (best with NVIDIA).",
-                )
-            } else {
-                tr(
-                    "Midulive codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
-                     tus espectadores eligen calidad sin depender de la transcodificación de Twitch.",
-                    "Midulive encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
-                     together: your viewers pick a quality without relying on Twitch transcoding.",
-                )
-            })))
-        .when(enhanced, |el| {
+            h_flex()
+                .gap_2()
+                .child(div().flex_1().text_sm().child("Enhanced Broadcasting"))
+                .child(Switch::new(("enhanced", ix)).small().checked(dest.enhanced).on_change(set_twitch(&main, id, TwitchOption::Enhanced))),
+        )
+        .child(hint(tr(
+            "Midulive codifica aquí las calidades que pide Twitch (en el Media Engine, sin CPU) y las envía juntas: \
+             tus espectadores eligen calidad sin depender de la transcodificación de Twitch.",
+            "Midulive encodes the qualities Twitch asks for here (on the Media Engine, no CPU) and sends them \
+             together: your viewers pick a quality without relying on Twitch transcoding.",
+        )))
+        .when(dest.enhanced, |el| {
             el.child(
                 h_flex()
                     .gap_2()
@@ -724,13 +705,13 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                 )
             }))
         })
-        .when(enhanced && vertical_on && dest.canvas == Canvas::Vertical, |el| {
+        .when(dest.enhanced && vertical_on && dest.canvas == Canvas::Vertical, |el| {
             el.child(hint(tr(
                 "Sólo funciona con Twitch en el lienzo principal; en el vertical emite como siempre.",
                 "Only works with Twitch on the main canvas; on the vertical one it streams as usual.",
             )))
         })
-        .when(enhanced && m.engine.is_streaming() && status.is_none(), |el| {
+        .when(dest.enhanced && m.engine.is_streaming() && status.is_none(), |el| {
             el.child(hint(tr("Se aplicará en la próxima emisión.", "Applies from the next stream.")))
         })
         .when_some(status, |el, (text, color)| el.child(div().text_xs().text_color(color).child(text)))
@@ -844,8 +825,8 @@ impl SettingsView {
                 .child(footnote(
                     if cfg!(windows) {
                         tr(
-                            "Las claves se guardan sólo en este equipo, en tu carpeta de usuario.",
-                            "Keys are stored only on this computer, in your user folder.",
+                            "Las claves se guardan sólo en este equipo, dentro de tu perfil de usuario.",
+                            "Keys are stored only on this PC, inside your user profile.",
                         )
                     } else {
                         tr(
@@ -1328,13 +1309,13 @@ impl SettingsView {
                 cx,
             ))
             .child(group(
-                if cfg!(windows) { tr("Sonido del equipo", "Computer sound") } else { tr("Sonido del Mac", "Mac sound") },
+                if cfg!(windows) { tr("Sonido del equipo", "PC sound") } else { tr("Sonido del Mac", "Mac sound") },
                 [row(
                     tr("Audio del sistema", "System audio"),
                     Some(if cfg!(windows) {
                         tr(
-                            "Captura lo que suena en la salida de audio predeterminada de Windows.",
-                            "Captures what plays on Windows' default audio output.",
+                            "Captura lo que suena en el equipo. El audio de Midulive se excluye.",
+                            "Captures what plays on this PC. Midulive's own audio is left out.",
                         )
                     } else {
                         tr(
@@ -1377,7 +1358,7 @@ impl SettingsView {
                 .detach();
             },
         ));
-        let reveal = Button::new("reveal-dir").ghost().small().icon(IconName::FolderOpen).tooltip(if cfg!(windows) { tr("Abrir en el Explorador de archivos", "Open in File Explorer") } else { tr("Abrir en Finder", "Open in Finder") }).on_click(
+        let reveal = Button::new("reveal-dir").ghost().small().icon(IconName::FolderOpen).tooltip(tr("Abrir en Finder", "Open in Finder")).on_click(
             on(&main, |m, _: &ClickEvent, _, cx| cx.open_with_system(std::path::Path::new(&m.config.output.record_dir))),
         );
         let app: &App = cx;
@@ -1448,17 +1429,10 @@ impl SettingsView {
                         ),
                         row(
                             tr("Códec", "Codec"),
-                            Some(if cfg!(windows) {
-                                tr(
-                                    "HEVC da mejor nitidez en texto y archivos más ligeros, pero Windows sólo lo reproduce con las «Extensiones de vídeo HEVC». H.264 se abre en cualquier parte. Sin codificador HEVC en la tarjeta gráfica, se graba en H.264.",
-                                    "HEVC gives sharper text and smaller files, but Windows only plays it with the “HEVC Video Extensions”. H.264 opens anywhere. Without an HEVC encoder on the graphics card, it records in H.264.",
-                                )
-                            } else {
-                                tr(
-                                    "HEVC da mejor nitidez en texto y archivos más ligeros. H.264 ofrece la máxima compatibilidad.",
-                                    "HEVC gives sharper text and smaller files. H.264 offers the widest compatibility.",
-                                )
-                            }),
+                            Some(tr(
+                                "HEVC da mejor nitidez en texto y archivos más ligeros. H.264 ofrece la máxima compatibilidad.",
+                                "HEVC gives sharper text and smaller files. H.264 offers the widest compatibility.",
+                            )),
                             choice(
                                 "record-codec",
                                 &main,
@@ -1565,7 +1539,6 @@ impl SettingsView {
                         choice("language", main, languages, language, false, |m, l, cx| m.set_language(l, cx)),
                         cx,
                     )),
-                    // Windows no tiene esa opción: la fila no se muestra.
                     cfg!(target_os = "macos").then(|| row(
                         tr("Ocultar las notificaciones", "Hide notifications"),
                         Some(tr(
@@ -1577,7 +1550,22 @@ impl SettingsView {
                             .on_change(on(main, |m, on: &bool, _, cx| m.set_hide_notifications(*on, cx))),
                         cx,
                     )),
-                    Some(row(
+                    // Windows has no notification filter for screen captures: point to Do Not Disturb instead.
+                    cfg!(windows).then(|| row(
+                        tr("No molestar", "Do not disturb"),
+                        Some(tr(
+                            "Windows no puede sacar sus avisos de una captura de pantalla. Activa «No molestar» antes de transmitir para que no salgan en el directo.",
+                            "Windows can't keep its notifications out of a screen capture. Turn on Do not disturb before you go live so they stay off your stream.",
+                        )),
+                        Button::new("do-not-disturb")
+                            .outline()
+                            .small()
+                            .icon(IconName::ExternalLink)
+                            .label(tr("Abrir ajustes", "Open settings"))
+                            .on_click(|_, _, cx| cx.open_url("ms-settings:notifications")),
+                        cx,
+                    )),
+                    crate::update::updates_itself().then(|| row(
                         tr("Buscar actualizaciones", "Check for updates"),
                         Some(tr(
                             "Al abrir la app y cada 6 horas. Si hay una versión nueva, sale un botón para instalarla arriba a la derecha; nunca se instala sola.",

@@ -1,5 +1,13 @@
 //! Interfaz GPUI: arranque de la app, tema, recursos y utilidades compartidas.
 
+/// A shortcut with the platform's main modifier: Command on macOS, Control
+/// elsewhere (GPUI binds `cmd` to the Windows key on Windows).
+macro_rules! primary {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") { concat!("cmd-", $keys) } else { concat!("ctrl-", $keys) }
+    };
+}
+
 mod about;
 mod accounts;
 mod clipboard;
@@ -154,9 +162,6 @@ const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
 /// Morado de Twitch.
 pub const TWITCH_PURPLE: u32 = 0x9146FF;
 
-/// Título de la ventana principal.
-pub const WINDOW_TITLE: &str = "Midulive";
-
 /// Icono de Lucide incluido en la app (`icons/<name>.svg`).
 pub fn lucide(name: &'static str) -> Icon {
     Icon::default().path(SharedString::from(format!("icons/{name}.svg")))
@@ -284,62 +289,69 @@ fn apply_theme(cx: &mut App) {
     });
 }
 
-/// Atajo escrito para macOS (`cmd-…`) en el sistema actual: en Windows ⌘ es Ctrl.
-fn keys(mac: &'static str) -> &'static str {
-    #[cfg(windows)]
-    if mac.contains("cmd-") {
-        // Se llama una vez por atajo al arrancar: la cadena vive lo que la app.
-        return Box::leak(mac.replace("cmd-", "ctrl-").into_boxed_str());
+/// How a shortcut with the main modifier reads on this platform: `⇧⌘Z` on
+/// macOS, `Ctrl+Shift+Z` elsewhere.
+pub fn shortcut_label(shift: bool, key: &str) -> String {
+    match (cfg!(target_os = "macos"), shift) {
+        (true, true) => format!("⇧⌘{key}"),
+        (true, false) => format!("⌘{key}"),
+        (false, true) => format!("Ctrl+Shift+{key}"),
+        (false, false) => format!("Ctrl+{key}"),
     }
-    mac
 }
 
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(keys("cmd-q"), Quit, None),
-        KeyBinding::new(keys("cmd-,"), OpenSettings, None),
-        KeyBinding::new(keys("cmd-shift-s"), ToggleStream, None),
-        KeyBinding::new(keys("cmd-shift-r"), ToggleRecord, None),
-        KeyBinding::new(keys("cmd-1"), Scene1, None),
-        KeyBinding::new(keys("cmd-2"), Scene2, None),
-        KeyBinding::new(keys("cmd-3"), Scene3, None),
-        KeyBinding::new(keys("cmd-4"), Scene4, None),
-        KeyBinding::new(keys("cmd-5"), Scene5, None),
-        KeyBinding::new(keys("cmd-6"), Scene6, None),
-        KeyBinding::new(keys("cmd-7"), Scene7, None),
-        KeyBinding::new(keys("cmd-8"), Scene8, None),
-        KeyBinding::new(keys("cmd-9"), Scene9, None),
+        KeyBinding::new(primary!("q"), Quit, None),
+        KeyBinding::new(primary!(","), OpenSettings, None),
+        KeyBinding::new(primary!("shift-s"), ToggleStream, None),
+        KeyBinding::new(primary!("shift-r"), ToggleRecord, None),
+        KeyBinding::new(primary!("1"), Scene1, None),
+        KeyBinding::new(primary!("2"), Scene2, None),
+        KeyBinding::new(primary!("3"), Scene3, None),
+        KeyBinding::new(primary!("4"), Scene4, None),
+        KeyBinding::new(primary!("5"), Scene5, None),
+        KeyBinding::new(primary!("6"), Scene6, None),
+        KeyBinding::new(primary!("7"), Scene7, None),
+        KeyBinding::new(primary!("8"), Scene8, None),
+        KeyBinding::new(primary!("9"), Scene9, None),
         // En teclados donde «+» va con mayúsculas, ⌘= también agranda.
-        KeyBinding::new(keys("cmd-+"), ChatZoomIn, None),
-        KeyBinding::new(keys("cmd-="), ChatZoomIn, None),
-        KeyBinding::new(keys("cmd--"), ChatZoomOut, None),
-        KeyBinding::new(keys("backspace"), DeleteSelected, Some("Midulive")),
-        KeyBinding::new(keys("delete"), DeleteSelected, Some("Midulive")),
-        KeyBinding::new(keys("left"), NudgeLeft, Some("Midulive")),
-        KeyBinding::new(keys("right"), NudgeRight, Some("Midulive")),
-        KeyBinding::new(keys("up"), NudgeUp, Some("Midulive")),
-        KeyBinding::new(keys("down"), NudgeDown, Some("Midulive")),
+        KeyBinding::new(primary!("+"), ChatZoomIn, None),
+        KeyBinding::new(primary!("="), ChatZoomIn, None),
+        KeyBinding::new(primary!("-"), ChatZoomOut, None),
+        KeyBinding::new("backspace", DeleteSelected, Some("Midulive")),
+        KeyBinding::new("delete", DeleteSelected, Some("Midulive")),
+        KeyBinding::new("left", NudgeLeft, Some("Midulive")),
+        KeyBinding::new("right", NudgeRight, Some("Midulive")),
+        KeyBinding::new("up", NudgeUp, Some("Midulive")),
+        KeyBinding::new("down", NudgeDown, Some("Midulive")),
         // En el contexto de la ventana principal: dentro de un campo de texto
         // ganan los atajos propios del campo (deshacer texto, copiar texto).
-        KeyBinding::new(keys("cmd-z"), Undo, Some("Midulive")),
-        KeyBinding::new(keys("cmd-shift-z"), Redo, Some("Midulive")),
-        KeyBinding::new(keys("cmd-y"), Redo, Some("Midulive")),
-        KeyBinding::new(keys("cmd-c"), CopyItem, Some("Midulive")),
-        KeyBinding::new(keys("cmd-v"), PasteItem, Some("Midulive")),
+        KeyBinding::new(primary!("z"), Undo, Some("Midulive")),
+        KeyBinding::new(primary!("shift-z"), Redo, Some("Midulive")),
+        KeyBinding::new(primary!("y"), Redo, Some("Midulive")),
+        KeyBinding::new(primary!("c"), CopyItem, Some("Midulive")),
+        KeyBinding::new(primary!("v"), PasteItem, Some("Midulive")),
     ]);
 }
 
 /// Menús de la app, en el idioma actual (se rehacen al cambiarlo).
 pub fn set_menus(cx: &mut App) {
+    // Sin forma de instalar versiones nuevas, «Buscar actualizaciones» siempre diría que no hay.
+    let check_updates = crate::update::updates_itself()
+        .then(|| MenuItem::action(tr("Buscar actualizaciones…", "Check for Updates…"), CheckForUpdates));
     cx.set_menus([
-        Menu::new("Midulive").items([
-            MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
-            MenuItem::action(tr("Buscar actualizaciones…", "Check for Updates…"), CheckForUpdates),
-            MenuItem::separator(),
-            MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
-            MenuItem::separator(),
-            MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
-        ]),
+        Menu::new("Midulive").items(
+            [Some(MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout)), check_updates]
+                .into_iter()
+                .flatten()
+                .chain([
+                    MenuItem::separator(),
+                    MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
+                ]),
+        ),
         Menu::new(tr("Edición", "Edit")).items([
             MenuItem::action(tr("Deshacer", "Undo"), Undo),
             MenuItem::action(tr("Rehacer", "Redo"), Redo),
@@ -374,9 +386,6 @@ pub fn run() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1040.), px(640.))),
                     titlebar: Some(TitlebarOptions {
-                        // En macOS no se ve (barra transparente); en Windows lo usan la
-                        // barra de tareas, Alt+Tab y la segunda copia para encontrarla.
-                        title: Some(WINDOW_TITLE.into()),
                         // gpui-component coloca los semáforos para una barra de 34 px (y = 9);
                         // la nuestra es más alta, así que los bajamos para centrarlos.
                         traffic_light_position: Some(point(px(9.), px(9. + (main_view::TOP_HEIGHT - 34.) / 2.))),
@@ -388,18 +397,7 @@ pub fn run() {
                 |window, cx| cx.new(|cx| main_view::Shell::new(config, window, cx)),
             );
             if let Err(error) = opened {
-                let message = trf!("No se pudo abrir la ventana: {error:#}", "Could not open the window: {error:#}");
-                log::error!("{message}");
-                eprintln!("{message}");
-                // Windows: sin consola, un fallo así no se vería; se avisa con el registro.
-                #[cfg(windows)]
-                ::platform::process::error_dialog(
-                    "Midulive",
-                    &match crate::logging::path() {
-                        Some(log) => format!("{message}\n\n{}: {}", tr("Registro", "Log"), log.display()),
-                        None => message,
-                    },
-                );
+                eprintln!("{}", trf!("No se pudo abrir la ventana: {error:#}", "Could not open the window: {error:#}"));
                 cx.quit();
                 return;
             }
@@ -486,6 +484,17 @@ pub use crate::config::parse_hex_color;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn shortcuts_read_with_the_platform_modifier() {
+        let (redo, scene) = (shortcut_label(true, "Z"), shortcut_label(false, "1"));
+        if cfg!(target_os = "macos") {
+            assert_eq!((redo.as_str(), scene.as_str()), ("⇧⌘Z", "⌘1"));
+        } else {
+            assert_eq!((redo.as_str(), scene.as_str()), ("Ctrl+Shift+Z", "Ctrl+1"));
+        }
+        assert_eq!(primary!("1"), if cfg!(target_os = "macos") { "cmd-1" } else { "ctrl-1" });
+    }
 
     #[core::prelude::v1::test]
     fn formats() {

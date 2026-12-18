@@ -7,6 +7,7 @@
 //! [--measure-metal] tiempo GPU acumulado en ns y número de previews escalados.
 //! [--image RUTA] añade un logo, [--cover] tapa el vídeo, [--reveal] quita la cartela a mitad, [--browser-adaptive] espacia capturas.
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
+//! [--no-record] solo emite, sin grabar. [--no-preview] no dibuja el preview (para medir consumo).
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
 use crate::engine::Engine;
@@ -14,9 +15,13 @@ use crate::{arg_value, flag};
 use std::time::Duration;
 
 pub fn run(args: &[String]) -> i32 {
+    #[cfg(target_os = "macos")]
     use crate::engine::compositor::{MEASURE_METAL, METAL_NS, SCALED_PREVIEWS};
+    #[cfg(target_os = "macos")]
     use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(target_os = "macos")]
     let measure = flag(args, "--measure-metal");
+    #[cfg(target_os = "macos")]
     MEASURE_METAL.store(measure, Relaxed);
     let mut config = Config::default();
     let (width, height, fps, kbps) = if flag(args, "--1080p60") {
@@ -251,18 +256,26 @@ pub fn run(args: &[String]) -> i32 {
         }
     });
 
-    // Con el preview ya a la vista, como en la app.
-    engine.preview_seen();
+    // Con el preview ya a la vista, como en la app (salvo con --no-preview).
+    let preview = !args.iter().any(|a| a == "--no-preview");
+    if preview {
+        engine.preview_seen();
+    }
     std::thread::sleep(Duration::from_millis(300));
     if chat_ms.is_some() && let Some(path) = arg_value(args, "--snapshot") {
-        save_png(&engine, preview_canvas, &path.replace(".png", "-antes.png"));
+        save_png(engine.preview_frame(preview_canvas), &path.replace(".png", "-antes.png"));
     }
-    let path = match engine.start_record(&config) {
-        Ok(path) => path,
-        Err(e) => {
-            eprintln!("FALLO start_record: {e:#}");
-            return 1;
+    let record = !args.iter().any(|a| a == "--no-record");
+    let path = if record {
+        match engine.start_record(&config) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                eprintln!("FALLO start_record: {e:#}");
+                return 1;
+            }
         }
+    } else {
+        None
     };
     // --late-vertical: el destino vertical se suma a un tercio de la prueba y se
     // quita a dos tercios, con la emisión en marcha (como el interruptor de la app).
@@ -280,11 +293,14 @@ pub fn run(args: &[String]) -> i32 {
     }
     let resync = flag(args, "--resync");
     let transition = flag(args, "--transition");
+    #[cfg(target_os = "macos")]
     let start = std::time::Instant::now();
     for i in 0..secs {
         for _ in 0..10 {
             // Mantiene vivo el preview (en la app lo marca la ventana al pintarse).
-            engine.preview_seen();
+            if preview {
+                engine.preview_seen();
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
         // Como la interfaz cada segundo: reabre cámaras y micro caídos o colgados.
@@ -311,7 +327,7 @@ pub fn run(args: &[String]) -> i32 {
                 println!("en transición: {}", engine.in_transition());
                 if let Some(path) = &snapshot {
                     let path = path.replace(".png", "-transicion.png");
-                    save_png(&engine, preview_canvas, &path);
+                    save_png(engine.preview_frame(preview_canvas), &path);
                 }
             } else {
                 engine.set_scene(&scene);
@@ -332,6 +348,7 @@ pub fn run(args: &[String]) -> i32 {
                 println!("t={}s − {} (en directo)", i + 1, dest.name);
             }
         }
+        #[cfg(target_os = "macos")]
         if measure {
             println!("metal t={:.6} ns={} previews={}", start.elapsed().as_secs_f64(), METAL_NS.load(Relaxed), SCALED_PREVIEWS.load(Relaxed));
         }
@@ -366,50 +383,42 @@ pub fn run(args: &[String]) -> i32 {
     let health = engine.frame_health(&config.scenes[0]);
     println!("estado de las fuentes: {health:?}");
     if let Some(path) = &snapshot {
-        save_png(&engine, preview_canvas, path);
+        save_png(engine.preview_frame(preview_canvas), path);
     }
     engine.stop_stream();
-    engine.stop_record();
+    if record {
+        engine.stop_record();
+    }
     engine.wait_for_outputs();
     let s = engine.stats();
     if let Some(err) = s.record_error {
         eprintln!("FALLO grabación: {err}");
         return 1;
     }
-    println!("ARCHIVO {}", path.display());
+    if let Some(path) = path {
+        println!("ARCHIVO {}", path.display());
+    }
     0
 }
 
-/// Guarda la imagen del preview de `canvas` como PNG.
-#[cfg(target_os = "macos")]
-fn save_png(engine: &Engine, canvas: crate::config::Canvas, path: &str) {
-    let Some(frame) = engine.preview_frame(canvas) else {
+/// Guarda un frame (NV12 o BGRA) como PNG.
+fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
+    let Some(frame) = frame else {
         eprintln!("sin frame para {path}");
         return;
     };
+    #[cfg(windows)]
+    {
+        let written = crate::engine::compositor::to_bgra(&frame)
+            .ok_or_else(|| "no se pudo leer el frame".to_string())
+            .and_then(|bgra| platform::wic::write_png(path, frame.width() as u32, frame.height() as u32, &bgra));
+        match written {
+            Ok(()) => println!("PNG {path}"),
+            Err(e) => eprintln!("no se pudo guardar {path}: {e}"),
+        }
+    }
+    #[cfg(target_os = "macos")]
     match platform::ci::write_png(&frame, path) {
-        Ok(()) => println!("PNG {path}"),
-        Err(e) => eprintln!("no se pudo guardar {path}: {e}"),
-    }
-}
-
-/// Guarda la imagen del preview de `canvas` como PNG (la última que se
-/// compuso para la interfaz, en BGRA).
-#[cfg(windows)]
-fn save_png(engine: &Engine, canvas: crate::config::Canvas, path: &str) {
-    let Some(preview) = engine.preview_image(canvas) else {
-        eprintln!("sin frame para {path}");
-        return;
-    };
-    let mut rgba = preview.take_bgra();
-    if rgba.is_empty() {
-        eprintln!("sin frame para {path}");
-        return;
-    }
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-    match image::save_buffer(path, &rgba, preview.width, preview.height, image::ExtendedColorType::Rgba8) {
         Ok(()) => println!("PNG {path}"),
         Err(e) => eprintln!("no se pudo guardar {path}: {e}"),
     }

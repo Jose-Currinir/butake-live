@@ -17,8 +17,6 @@ getrandom = "0.3"
 gpui-kit = "0.10.0"
 log = "0.4.35"
 parking_lot = "0.13.0"
-platform = { package = "midulive-platform", path = "crates/platform" }
-rustix = { version = "1", features = ["event"] }
 rustls = "0.23"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -26,8 +24,7 @@ sha2 = "0.11"
 tempfile = "3.27.0"
 webpki-roots = "1.0.12"
 
-# Frameworks de Apple: sólo en macOS. En Windows, el crate `platform` da la misma
-# API sobre Direct3D 11, Media Foundation, WASAPI y Windows.Graphics.Capture.
+# Apple frameworks: only on macOS. Windows uses its own backend.
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3.1"
 objc2 = "0.6"
@@ -39,17 +36,15 @@ objc2-core-media = "0.3"
 objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
 objc2-foundation = "0.3"
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+platform = { package = "midulive-platform", path = "crates/platform" }
 rustix = { version = "1", features = ["event", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
-
-[build-dependencies]
-embed-resource = "3"
+platform_windows = { package = "midulive-platform-windows", path = "crates/platform/windows" }
+image = { version = "0.25", default-features = false }
 
 [workspace]
-members = ["crates/platform"]
+members = ["crates/platform", "crates/platform/windows"]
 exclude = ["vendor"]
 
 # Parches locales del renderizador y la interfaz (ver vendor/*/MIDULIVE.md).
@@ -76,9 +71,9 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-pre-apple = { version = "=0.3.12", features = ["test-support"] }
+
 [dev-dependencies]
 # test-support directo sobre GPUI (la feature equivalente de gpui-kit arrastra un backend incompatible).
 gpui-pre = { version = "=0.3.12", features = ["test-support"] }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-gpui-pre-apple = { version = "=0.3.12", features = ["test-support"] }

@@ -340,15 +340,11 @@ impl MainView {
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
             cx.background_spawn(async move {
-                let probe = || {
+                crate::autoreleasepool(|| {
                     // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
                     engine.check_audio_devices();
                     *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
-                };
-                #[cfg(target_os = "macos")]
-                objc2::rc::autoreleasepool(|_| probe());
-                #[cfg(windows)]
-                probe();
+                });
                 probing.store(false, std::sync::atomic::Ordering::Release);
             })
             .detach();
@@ -1505,36 +1501,22 @@ impl MainView {
         if pages.is_empty() {
             return;
         }
-        // En Windows, cada página en el navegador predeterminado.
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = window;
-            for page in &pages {
-                cx.open_url(page);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let mut open = std::process::Command::new("/usr/bin/open");
-            // `-n`: con Helium ya abierto, `open` ignoraría los argumentos; Helium los pasa a su instancia.
-            open.args(["-n", "-a", "Helium", "--args", "--new-window"]).args(pages);
-            let opened = cx.background_spawn(async move { open.output() });
-            cx.spawn_in(window, async move |this, cx| {
-                let error = match opened.await {
-                    Ok(out) if out.status.success() => return,
-                    Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                    Err(e) => e.to_string(),
-                };
-                this.update_in(cx, |_, window, cx| {
-                    window.push_notification(
-                        Notification::error(error).title(tr("No se pudo abrir Helium", "Couldn't open Helium")),
-                        cx,
-                    );
-                })
-                .ok();
+        let opened = cx.background_spawn(async move { open_pages(pages) });
+        cx.spawn_in(window, async move |this, cx| {
+            let error = match opened.await {
+                Ok(out) if out.status.success() => return,
+                Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                Err(e) => e.to_string(),
+            };
+            this.update_in(cx, |_, window, cx| {
+                window.push_notification(
+                    Notification::error(error).title(tr("No se pudo abrir Helium", "Couldn't open Helium")),
+                    cx,
+                );
             })
-            .detach();
-        }
+            .ok();
+        })
+        .detach();
     }
 
     /// Lo que conviene revisar antes de emitir: micrófono silenciado o sin
@@ -1623,8 +1605,6 @@ pub struct Shell {
     chat_panel: Entity<LivePanel>,
     /// Panel de chat a la derecha del preview (alguna cuenta conectada y panel no oculto).
     show_chat: bool,
-    /// La GPU llegó a componer (`Some(false)`) y se perdió después (`Some(true)`, ya avisado).
-    gpu_lost: Option<bool>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -1665,7 +1645,6 @@ impl Shell {
         App::on_action(cx, move |_: &super::CheckForUpdates, cx| updater.update(cx, |u, cx| u.check(true, cx)));
         let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
-        let ticker = main.read(cx).ticker.clone();
         let _subs = vec![
             cx.observe(&main, |this: &mut Self, main, cx| {
                 let show = chat_panel_visible(&main, cx);
@@ -1675,36 +1654,6 @@ impl Shell {
                 }
             }),
             cx.observe(&meters, |_, _, cx| cx.notify()),
-            // Windows reinició el controlador de la GPU (actualización, cuelgue):
-            // el dispositivo no vuelve a dibujar y la imagen queda congelada o en
-            // negro. Se dice qué pasa y qué hacer, una vez.
-            cx.observe_in(&ticker, window, |this: &mut Self, _, window, cx| {
-                use crate::engine::gpu::Renderer;
-                if !cfg!(windows) {
-                    return;
-                }
-                let failed = match &this.main.read(cx).stats.gpu.renderer {
-                    Renderer::Failed => true,
-                    Renderer::Pending => return,
-                    _ => false,
-                };
-                match (this.gpu_lost, failed) {
-                    (None, false) => this.gpu_lost = Some(false),
-                    (Some(false), true) => {
-                        this.gpu_lost = Some(true);
-                        window.push_notification(
-                            Notification::error(tr(
-                                "Windows reinició el controlador de la tarjeta gráfica y la imagen ya no se actualiza. Cierra y vuelve a abrir Midulive para seguir (tu configuración está guardada).",
-                                "Windows restarted the graphics driver and the picture no longer updates. Close and reopen Midulive to continue (your settings are saved).",
-                            ))
-                            .title(tr("Se perdió la tarjeta gráfica", "Graphics card lost"))
-                            .autohide(false),
-                            cx,
-                        );
-                    }
-                    _ => {}
-                }
-            }),
         ];
         // Al cambiar de app con ⌘ pulsado no llega la suelta de la tecla.
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
@@ -1762,7 +1711,7 @@ impl Shell {
 
         Self {
             close_state: CloseState::Open, main, top, preview, dock, status, meters, meter_slots,
-            chat_panel, show_chat, gpu_lost: None, focus, _subs,
+            chat_panel, show_chat, focus, _subs,
         }
     }
 }
@@ -1942,7 +1891,6 @@ impl Render for Shell {
             }))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
                 let m = ev.modifiers;
-                // La tecla de los atajos: ⌘ en macOS y Ctrl en Windows.
                 let only_cmd = if cfg!(target_os = "macos") {
                     m.platform && !(m.shift || m.alt || m.control)
                 } else {
@@ -2119,6 +2067,34 @@ fn own_clicks<E: InteractiveElement>(el: E) -> E {
     el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
+/// El menú de la app en Windows (en macOS es la barra de menús del sistema).
+#[cfg(not(target_os = "macos"))]
+fn app_menu_button(main: Entity<MainView>) -> Stateful<Div> {
+    div().id("app-menu-wrap").child(Button::new("app-menu").ghost().small().label("Midulive").dropdown_caret(true).dropdown_menu(move |menu, _, _| {
+        let item = |label: &'static str| PopupMenuItem::new(label);
+        let (settings, undo, redo, chat) = (main.clone(), main.clone(), main.clone(), main.clone());
+        menu.item(item(tr("Acerca de Midulive", "About Midulive")).on_click(|_, window, cx| super::about::open(window, cx)))
+            .when(crate::update::updates_itself(), |menu| menu.item(
+                item(tr("Buscar actualizaciones…", "Check for Updates…"))
+                    .on_click(|_, _, cx| cx.dispatch_action(&super::CheckForUpdates)),
+            ))
+            .separator()
+            .item(item(tr("Ajustes…  (Ctrl+,)", "Settings…  (Ctrl+,)")).on_click(move |_, window, cx| {
+                settings.update(cx, |m, cx| settings::open(m, window, cx));
+            }))
+            .separator()
+            .item(item(tr("Deshacer  (Ctrl+Z)", "Undo  (Ctrl+Z)")).on_click(move |_, _, cx| undo.update(cx, |m, cx| m.undo(cx))))
+            .item(item(tr("Rehacer  (Ctrl+Y)", "Redo  (Ctrl+Y)")).on_click(move |_, _, cx| redo.update(cx, |m, cx| m.redo(cx))))
+            .separator()
+            .item(
+                item(tr("Mostrar / ocultar panel de chat", "Show / Hide Chat Panel"))
+                    .on_click(move |_, _, cx| chat.update(cx, |m, cx| m.toggle_chat_panel(cx))),
+            )
+            .separator()
+            .item(item(tr("Salir", "Exit")).on_click(|_, _, cx| cx.dispatch_action(&super::Quit)))
+    }))
+}
+
 impl Render for TopBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main = self.main.clone();
@@ -2250,7 +2226,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("undo-2"))
-                                    .tooltip(format!("{} ({})", tr("Deshacer", "Undo"), shortcut("⌘Z", "Ctrl+Z")))
+                                    .tooltip(format!("{} ({})", tr("Deshacer", "Undo"), super::shortcut_label(false, "Z")))
                                     .disabled(!m.can_undo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.undo(cx))),
                             )
@@ -2259,7 +2235,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("redo-2"))
-                                    .tooltip(format!("{} ({})", tr("Rehacer", "Redo"), shortcut("⇧⌘Z", "Ctrl+Y")))
+                                    .tooltip(format!("{} ({})", tr("Rehacer", "Redo"), super::shortcut_label(true, "Z")))
                                     .disabled(!m.can_redo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.redo(cx))),
                             ),
@@ -2269,68 +2245,63 @@ impl Render for TopBar {
                             .ghost()
                             .small()
                             .icon(IconName::Settings)
-                            .tooltip(format!("{} ({})", tr("Ajustes", "Settings"), shortcut("⌘,", "Ctrl+,")))
+                            .tooltip(format!("{} ({})", tr("Ajustes", "Settings"), super::shortcut_label(false, ",")))
                             .on_click(on(&main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
                     )),
             )
     }
 }
 
-/// El menú de la app en Windows (en macOS es la barra de menús del sistema).
-#[cfg(not(target_os = "macos"))]
-fn app_menu_button(main: Entity<MainView>) -> Stateful<Div> {
-    div().id("app-menu-wrap").child(Button::new("app-menu").ghost().small().label("Midulive").dropdown_caret(true).dropdown_menu(move |menu, _, _| {
-        let item = |label: &'static str| PopupMenuItem::new(label);
-        let (settings, undo, redo, chat) = (main.clone(), main.clone(), main.clone(), main.clone());
-        menu.item(item(tr("Acerca de Midulive", "About Midulive")).on_click(|_, window, cx| super::about::open(window, cx)))
-            .item(
-                item(tr("Buscar actualizaciones…", "Check for Updates…"))
-                    .on_click(|_, _, cx| cx.dispatch_action(&super::CheckForUpdates)),
-            )
-            .separator()
-            .item(item(tr("Ajustes…  (Ctrl+,)", "Settings…  (Ctrl+,)")).on_click(move |_, window, cx| {
-                settings.update(cx, |m, cx| settings::open(m, window, cx));
-            }))
-            .separator()
-            .item(item(tr("Deshacer  (Ctrl+Z)", "Undo  (Ctrl+Z)")).on_click(move |_, _, cx| undo.update(cx, |m, cx| m.undo(cx))))
-            .item(item(tr("Rehacer  (Ctrl+Y)", "Redo  (Ctrl+Y)")).on_click(move |_, _, cx| redo.update(cx, |m, cx| m.redo(cx))))
-            .separator()
-            .item(
-                item(tr("Mostrar / ocultar panel de chat", "Show / Hide Chat Panel"))
-                    .on_click(move |_, _, cx| chat.update(cx, |m, cx| m.toggle_chat_panel(cx))),
-            )
-            .separator()
-            .item(item(tr("Salir", "Exit")).on_click(|_, _, cx| cx.dispatch_action(&super::Quit)))
-    }))
-}
-
-/// Atajo para mostrar: `⌘Z` en macOS y `Ctrl+Z` en Windows.
-pub(super) fn shortcut(mac: &str, windows: &str) -> String {
-    if cfg!(target_os = "macos") { mac.to_owned() } else { windows.to_owned() }
-}
-
 // =====================================================================
 // Preview
 // =====================================================================
+
+#[cfg(windows)]
+type PreviewImages = Vec<(Canvas, crate::engine::sys::PixelBuffer, std::sync::Arc<gpui_kit::RenderImage>)>;
+
+/// Paints a preview frame as a GPUI image. A new frame replaces the canvas's
+/// previous image, which is released from the sprite atlas.
+#[cfg(windows)]
+fn paint_preview_image(
+    images: &mut PreviewImages,
+    canvas: Canvas,
+    rect: Bounds<Pixels>,
+    frame: &crate::engine::sys::PixelBuffer,
+    window: &mut Window,
+) {
+    let cached = images.iter().position(|(c, ..)| *c == canvas);
+    let image = match cached {
+        Some(i) if images[i].1 == *frame => images[i].2.clone(),
+        _ => {
+            let Some(bgra) = compositor::to_bgra(frame) else { return };
+            let Some(buffer) = image::RgbaImage::from_raw(frame.width() as u32, frame.height() as u32, bgra) else {
+                return;
+            };
+            let image = std::sync::Arc::new(gpui_kit::RenderImage::new([image::Frame::new(buffer)]));
+            let entry = (canvas, frame.clone(), image.clone());
+            match cached {
+                Some(i) => {
+                    let (_, _, old) = std::mem::replace(&mut images[i], entry);
+                    window.drop_image(old).ok();
+                }
+                None => images.push(entry),
+            }
+            image
+        }
+    };
+    window.paint_image(rect, rect, Default::default(), image, 0, false).ok();
+}
 
 struct PreviewView {
     main: Entity<MainView>,
     engine: Engine,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Última imagen del preview subida a GPUI por lienzo (Windows), con su
-    /// número de secuencia: la anterior se quita del atlas al cambiar.
+    /// Last preview frame of each canvas and its uploaded image.
     #[cfg(windows)]
-    images: Rc<std::cell::RefCell<[Option<(u64, std::sync::Arc<RenderImage>)>; 2]>>,
+    images: Rc<std::cell::RefCell<PreviewImages>>,
     #[cfg(test)]
     renders: usize,
     _subs: [Subscription; 2],
-}
-
-/// Imagen del preview de Windows como imagen de GPUI (que también es BGRA).
-#[cfg(windows)]
-fn preview_render_image(preview: &crate::engine::compositor::PreviewImage) -> Option<std::sync::Arc<RenderImage>> {
-    let buffer = image::RgbaImage::from_raw(preview.width, preview.height, preview.take_bgra())?;
-    Some(std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 
 /// Alto reservado sobre cada lienzo para su nombre cuando se ven los dos.
@@ -2601,14 +2572,8 @@ impl Render for PreviewView {
         });
         let empty = m.config.active_scene().sources.is_empty();
         self.engine.preview_seen();
-        #[cfg(target_os = "macos")]
         let frames: ArrayVec<(Canvas, crate::engine::sys::PixelBuffer), 2> =
             canvases.iter().filter_map(|(c, _)| Some((*c, self.engine.preview_frame(*c)?))).collect();
-        #[cfg(windows)]
-        let previews: ArrayVec<(Canvas, std::sync::Arc<crate::engine::compositor::PreviewImage>), 2> =
-            canvases.iter().filter_map(|(c, _)| Some((*c, self.engine.preview_image(*c)?))).collect();
-        #[cfg(windows)]
-        let images = self.images.clone();
         let hide_chat = self.hide_chat_buttons(cx);
         let twitch_marks = self.twitch_marks(cx);
         let muted = cx.theme().muted_foreground;
@@ -2616,6 +2581,8 @@ impl Render for PreviewView {
 
         let engine = self.engine.clone();
         let bounds_cell = self.bounds.clone();
+        #[cfg(windows)]
+        let images = self.images.clone();
         let accent = palette::accent();
         div()
             .id("stage")
@@ -2674,29 +2641,11 @@ impl Render for PreviewView {
                             },
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
-                                    #[cfg(target_os = "macos")]
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
+                                        #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
-                                    }
-                                    // En Windows el compositor deja el preview en memoria y se
-                                    // sube como imagen. TODO(windows): pintar la textura D3D11
-                                    // directamente, sin copia, cuando GPUI lo permita.
-                                    #[cfg(windows)]
-                                    if let Some((_, preview)) = previews.iter().find(|(c, _)| c == canvas) {
-                                        let slot = match canvas {
-                                            Canvas::Main => 0,
-                                            Canvas::Vertical => 1,
-                                        };
-                                        let mut cache = images.borrow_mut();
-                                        if cache[slot].as_ref().is_none_or(|(seq, _)| *seq != preview.seq)
-                                            && let Some(image) = preview_render_image(preview)
-                                            && let Some((_, old)) = cache[slot].replace((preview.seq, image))
-                                        {
-                                            let _ = window.drop_image(old);
-                                        }
-                                        if let Some((_, image)) = &cache[slot] {
-                                            let _ = window.paint_image(*rect, *rect, Corners::default(), image.clone(), 0, false);
-                                        }
+                                        #[cfg(windows)]
+                                        paint_preview_image(&mut images.borrow_mut(), *canvas, *rect, frame, window);
                                     }
                                 }
                                 if rects.len() > 1 {
@@ -3248,48 +3197,17 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
         problems.push(tr("El micrófono está silenciado.", "The microphone is muted.").to_string());
     } else if audio.mic_enabled && !mic_live {
         problems.push(
-            if cfg!(windows) {
-                tr(
-                    "El micrófono no recibe señal: revisa que esté conectado y, en Configuración → Privacidad y seguridad → \
-                     Micrófono, que esté activado «Permitir que las aplicaciones de escritorio accedan al micrófono».",
-                    "The microphone has no signal: check that it's connected and, in Settings → Privacy & security → \
-                     Microphone, that “Let desktop apps access your microphone” is on.",
-                )
-            } else {
-                tr(
-                    "El micrófono no recibe señal: revisa que esté conectado y que Midulive tenga permiso.",
-                    "The microphone has no signal: check that it's connected and that Midulive has permission.",
-                )
-            }
+            tr(
+                "El micrófono no recibe señal: revisa que esté conectado y que Midulive tenga permiso.",
+                "The microphone has no signal: check that it's connected and that Midulive has permission.",
+            )
             .into(),
         );
     }
     let scene = config.active_scene();
-    // Traído de un Mac: quitar el fondo (Vision) aún no existe en Windows.
-    if cfg!(windows) {
-        for source in scene.sources.iter().filter(|s| s.visible && s.effects.remove_background) {
-            problems.push(trf!(
-                "«{}» tiene «Quitar fondo», que Windows aún no hace: se verá con su fondo.",
-                "“{}” has “Remove background”, which Windows can't do yet: it will show its background.",
-                source.name
-            ));
-        }
-    }
     for (id, state) in health {
         let Some(source) = scene.sources.iter().find(|s| s.id == *id) else { continue };
         match state {
-            FrameHealth::Missing if cfg!(windows) && matches!(source.kind, SourceKind::Browser(_)) => problems.push(trf!(
-                "«{}» no carga: revisa la dirección. Si ninguna página carga, instala el «Runtime de WebView2» de Microsoft.",
-                "“{}” doesn't load: check the address. If no page loads, install Microsoft's “WebView2 Runtime”.",
-                source.name
-            )),
-            FrameHealth::Missing if cfg!(windows) && matches!(source.kind, SourceKind::Camera { .. }) => problems.push(trf!(
-                "«{}» no muestra imagen: revisa que la cámara esté conectada y libre, y en Configuración → Privacidad y \
-                 seguridad → Cámara, que esté activado «Permitir que las aplicaciones de escritorio accedan a la cámara».",
-                "“{}” shows no image: check that the camera is connected and not in use, and in Settings → Privacy & \
-                 security → Camera, that “Let desktop apps access your camera” is on.",
-                source.name
-            )),
             FrameHealth::Missing => problems.push(trf!(
                 "«{}» no muestra imagen: revisa el permiso, el dispositivo o la ventana capturada.",
                 "“{}” shows no image: check the permission, the device or the captured window.",
@@ -3438,7 +3356,7 @@ impl Dock {
                 )
                 .child(div().flex_1().min_w_0().truncate().text_sm().child(scene.name.clone()))
                 .when(self.scene_hints && ix < 9, |el| {
-                    el.child(div().text_xs().text_color(theme.muted_foreground).child(shortcut(&format!("⌘{}", ix + 1), &format!("Ctrl+{}", ix + 1))))
+                    el.child(div().text_xs().text_color(theme.muted_foreground).child(super::shortcut_label(false, &(ix + 1).to_string())))
                 })
                 .context_menu({
                     let weak = main.downgrade();
@@ -3469,7 +3387,7 @@ impl Dock {
                         weak.update(cx, |m, cx| dialogs::add_source(m, kind, window, cx)).ok();
                     })
                 };
-                let menu = menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
+                menu.item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
                     .item(item(tr("Captura de ventana", "Window capture"), AppIcon::Window.icon(), dialogs::NewSource::Window))
                     .item(item(tr("Cámara", "Camera"), AppIcon::Camera.icon(), dialogs::NewSource::Camera))
                     .separator()
@@ -3480,8 +3398,8 @@ impl Dock {
                     .item(item(tr("Cuenta atrás", "Countdown"), AppIcon::Timer.icon(), dialogs::NewSource::Countdown))
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
-                    .item(item(tr("Alertas de Twitch", "Twitch alerts"), super::twitch_glyph(), dialogs::NewSource::TwitchAlerts));
-                menu.item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
+                    .item(item(tr("Alertas de Twitch", "Twitch alerts"), super::twitch_glyph(), dialogs::NewSource::TwitchAlerts))
+                    .item(item(tr("Navegador (web)", "Browser (web)"), lucide("globe"), dialogs::NewSource::Browser))
             },
         );
         let actions = h_flex()
@@ -3743,25 +3661,14 @@ impl Dock {
                                             .text_color(palette::live())
                                             .child(tr("satura", "clipping"))
                                             .tooltip(|window, cx| {
-                                                Tooltip::new(if cfg!(windows) {
-                                                    tr(
-                                                        "La señal ya llega recortada del micrófono o de la interfaz. \
-                                                         Baja su ganancia de entrada (o el volumen en Configuración → \
-                                                         Sistema → Sonido → Entrada) hasta que deje de aparecer.",
-                                                        "The signal is already clipped when it leaves the microphone \
-                                                         or the interface. Lower its input gain (or the volume in \
-                                                         Settings → System → Sound → Input) until this goes away.",
-                                                    )
-                                                } else {
-                                                    tr(
-                                                        "La señal ya llega recortada del micrófono o de la interfaz. \
-                                                         Baja su ganancia de entrada (o el volumen de entrada en \
-                                                         Ajustes del Sistema → Sonido) hasta que deje de aparecer.",
-                                                        "The signal is already clipped when it leaves the microphone \
-                                                         or the interface. Lower its input gain (or the input volume \
-                                                         in System Settings → Sound) until this goes away.",
-                                                    )
-                                                })
+                                                Tooltip::new(tr(
+                                                    "La señal ya llega recortada del micrófono o de la interfaz. \
+                                                     Baja su ganancia de entrada (o el volumen de entrada en \
+                                                     Ajustes del Sistema → Sonido) hasta que deje de aparecer.",
+                                                    "The signal is already clipped when it leaves the microphone \
+                                                     or the interface. Lower its input gain (or the input volume \
+                                                     in System Settings → Sound) until this goes away.",
+                                                ))
                                                 .build(window, cx)
                                             }),
                                     )
@@ -3827,9 +3734,15 @@ impl Dock {
                     .text_color(theme.muted_foreground)
                     .truncate()
                     .child(if cfg!(windows) {
-                        tr("Todo lo que suena en el equipo", "Everything playing on the computer")
+                        tr(
+                            "Todo lo que suena en el equipo (excepto Midulive)",
+                            "Everything playing on this PC (except Midulive)",
+                        )
                     } else {
-                        tr("Todo lo que suena en el Mac (excepto Midulive)", "Everything playing on the Mac (except Midulive)")
+                        tr(
+                            "Todo lo que suena en el Mac (excepto Midulive)",
+                            "Everything playing on the Mac (except Midulive)",
+                        )
                     })
                     .into_any_element(),
                 audio.system_enabled,
@@ -4486,4 +4399,27 @@ impl Devices {
             Self { shareable: devices::list_shareable(), cameras: Vec::new() }
         }
     }
+}
+
+/// Abre las páginas del directo en una ventana nueva de Helium.
+#[cfg(target_os = "macos")]
+fn open_pages(pages: Vec<String>) -> std::io::Result<std::process::Output> {
+    let mut open = std::process::Command::new("/usr/bin/open");
+    // `-n`: con Helium ya abierto, `open` ignoraría los argumentos; Helium los pasa a su instancia.
+    open.args(["-n", "-a", "Helium", "--args", "--new-window"]).args(pages);
+    open.output()
+}
+
+/// Abre las páginas del directo en el navegador predeterminado, una por una.
+#[cfg(windows)]
+fn open_pages(pages: Vec<String>) -> std::io::Result<std::process::Output> {
+    let mut last = None;
+    for page in pages {
+        let out = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &page]).output()?;
+        if !out.status.success() {
+            return Ok(out);
+        }
+        last = Some(out);
+    }
+    last.ok_or_else(|| std::io::Error::other("no pages"))
 }

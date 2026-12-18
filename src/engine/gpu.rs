@@ -117,7 +117,7 @@ fn device_utilization(registry_id: Option<u64>) -> Option<f32> {
 /// ocupado, como el Administrador de tareas).
 #[cfg(windows)]
 fn device_utilization(_registry_id: Option<u64>) -> Option<f32> {
-    platform::gpu::utilization()
+    platform::iokit::accelerator_utilization(None)
 }
 
 // ---------- Diagnóstico ----------

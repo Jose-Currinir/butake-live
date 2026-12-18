@@ -73,11 +73,12 @@ impl Machine for System {
         if !Path::new(path).is_file() {
             return None;
         }
+        // Media Foundation entrega los fotogramas sin girar, así que el tamaño es el decodificado.
         #[cfg(windows)]
-        return platform::av::Asset::open(path).video_size().map(|((w, h), turn)| {
-            let (w, h) = if turn { (h, w) } else { (w, h) };
-            (w as f32, h as f32)
-        });
+        return platform::media::Asset::open(path)
+            .ok()?
+            .video_size()
+            .map(|(w, h)| (w as f32, h as f32));
         #[cfg(target_os = "macos")]
         objc2::rc::autoreleasepool(|_| {
             let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
@@ -92,11 +93,15 @@ impl Machine for System {
     }
 }
 
+/// Monitores tal como los identifica la captura de Windows: el número de `\\.\DISPLAYn` y su nombre.
+/// El principal va primero, como en macOS, porque es al que se cae si OBS no indica pantalla.
 #[cfg(windows)]
 fn system_displays() -> Vec<ObsDisplay> {
-    platform::cg::active_displays()
+    let mut displays = platform::capture::displays();
+    displays.sort_by_key(|d| !d.primary);
+    displays
         .into_iter()
-        .map(|id| ObsDisplay { id, uuid: platform::cg::display_uuid(id), pixels: platform::cg::display_size(id).unwrap_or((0, 0)) })
+        .map(|d| ObsDisplay { id: d.id, uuid: d.name, pixels: (d.width, d.height) })
         .collect()
 }
 
@@ -275,6 +280,13 @@ fn parse_size(text: &str) -> Option<(f32, f32)> {
 
 /// Escala con la que Midulive captura una pantalla: los recortes, en píxeles
 /// de la pantalla en OBS, pasan a píxeles de la captura.
+#[cfg(windows)]
+fn capture_fit(_: (f32, f32), _: (f32, f32)) -> f32 {
+    // Windows.Graphics.Capture entrega la pantalla a tamaño nativo.
+    1.0
+}
+
+#[cfg(target_os = "macos")]
 fn capture_fit(pixels: (f32, f32), canvas: (f32, f32)) -> f32 {
     let pixels = (f64::from(pixels.0), f64::from(pixels.1));
     platform::capture::capture_scale(pixels, (f64::from(canvas.0), f64::from(canvas.1))) as f32
@@ -779,11 +791,7 @@ impl Importer<'_> {
                             adaptive_fps: false,
                             css: s["css"].as_str().map(str::to_string).unwrap_or_else(|| crate::config::BROWSER_DEFAULT_CSS.into()),
                         };
-                        if cfg!(windows) {
-                            self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) entra con el audio del escritorio"));
-                        } else {
-                            self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) no se captura"));
-                        }
+                        self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) no se captura"));
                         let opacity = self.opacity(source);
                         visual(SourceKind::Browser(browser), Some(page), (1.0, 1.0), opacity)
                     }
@@ -1143,26 +1151,12 @@ pub fn cli(args: &[String]) -> i32 {
 }
 
 /// ¿Hay otra instancia de Midulive (la app, no esta orden) en marcha?
-#[cfg(not(windows))]
-fn app_running() -> bool {
-    let own = std::process::id().to_string();
-    std::process::Command::new("pgrep")
-        .args(["-x", "midulive"])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).lines().any(|pid| pid.trim() != own))
-        .unwrap_or(false)
-}
-
-/// En Windows, con `tasklist` (CSV: "nombre","PID",…).
 #[cfg(windows)]
 fn app_running() -> bool {
     let own = std::process::id().to_string();
-    use std::os::windows::process::CommandExt;
-    /// Sin ventana de consola que parpadee.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // CSV sin cabecera: "midulive.exe","1234",...
     std::process::Command::new("tasklist")
         .args(["/FI", "IMAGENAME eq midulive.exe", "/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map(|out| {
             String::from_utf8_lossy(&out.stdout)
@@ -1170,6 +1164,16 @@ fn app_running() -> bool {
                 .filter_map(|line| line.split(',').nth(1))
                 .any(|pid| pid.trim_matches('"') != own)
         })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn app_running() -> bool {
+    let own = std::process::id().to_string();
+    std::process::Command::new("pgrep")
+        .args(["-x", "midulive"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).lines().any(|pid| pid.trim() != own))
         .unwrap_or(false)
 }
 
@@ -1476,9 +1480,27 @@ mod tests {
         assert_eq!(platform_for("", "rtmps://live-api-s.facebook.com:443/rtmp/"), Platform::Facebook);
         // La captura llega al menos a 4K aunque el lienzo sea menor.
         assert_eq!(capture_fit((3840.0, 2160.0), (1920.0, 1080.0)), 1.0);
-        assert_eq!(capture_fit((5120.0, 2880.0), (1920.0, 1080.0)), 0.75);
+        assert_eq!(capture_fit((5120.0, 2880.0), (1920.0, 1080.0)), if cfg!(windows) { 1.0 } else { 0.75 });
         assert_eq!(capture_fit((5120.0, 2880.0), (7680.0, 4320.0)), 1.0);
         let ini = Ini::parse("\u{feff}[A]\nk = v\n;c\n[B]\nn=2\nempty=\n");
         assert_eq!((ini.get("A", "k"), ini.num("B", "n"), ini.get("B", "empty")), (Some("v"), Some(2.0), None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lists_the_connected_displays_with_the_main_one_first() {
+        let displays = System.displays();
+        assert!(!displays.is_empty());
+        assert!(displays.iter().all(|d| d.pixels.0 > 0 && d.pixels.1 > 0 && d.uuid.starts_with(r"\\.\DISPLAY")));
+        assert_eq!(displays[0].id, crate::engine::devices::main_display_id());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_has_no_video_size_for_a_file_that_is_not_a_video() {
+        let path = std::env::temp_dir().join("midulive-obs-import-not-a-video.mp4");
+        std::fs::write(&path, b"not a video").unwrap();
+        assert_eq!(System.video_size(path.to_str().unwrap()), None);
+        let _ = std::fs::remove_file(path);
     }
 }

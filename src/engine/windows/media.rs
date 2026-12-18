@@ -1,62 +1,65 @@
-//! Fuente de vídeo en Windows: decodifica un archivo con Media Foundation en su
-//! propio hilo y publica cada fotograma a su hora. El audio entra en el
-//! mezclador como una entrada más, al mismo reloj que la imagen.
+//! Video file source: decodes a file with the Media Foundation source reader
+//! on its own thread and publishes each frame at its time. The audio enters
+//! the mixer as one more input, on the same clock as the image.
 
-use super::audio::AudioInput;
+use super::audio::{AudioInput, BLOCK_FRAMES, SAMPLE_RATE};
 use super::capture::FrameSlot;
-use platform::av::{Pass, Sample};
+use super::devices::bgra_image;
+use platform::media::{Asset, Reader, VideoSample};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// El audio se entrega con este margen sobre su hora (el mezclador lo coloca).
+/// Decoding lead. Both tracks keep their presentation time.
+const VIDEO_LEAD: Duration = Duration::from_millis(45);
 const AUDIO_LEAD: Duration = Duration::from_millis(110);
-/// Margen para abrir el archivo antes del primer fotograma de una pasada.
-const START_LEAD: Duration = Duration::from_millis(60);
-/// Espera máxima de una vez (para atender a la cancelación).
+/// Audio delivered ahead below which it is refilled.
+const AUDIO_REFILL: Duration = Duration::from_millis(80);
+/// Longest wait between loop turns (to notice cancellation).
 const MAX_WAIT: Duration = Duration::from_millis(20);
-/// Un fotograma con más retraso que esto se salta.
-const LATE: Duration = Duration::from_millis(80);
-/// Más que esto (unos 115 días) sólo lo declara un archivo dañado.
-const MAX_PTS: Duration = Duration::from_secs(10_000_000);
+/// Longer than this (about 115 days) only a damaged file declares.
+const MAX_DURATION_SECS: f64 = 1.0e7;
+const CHANNELS: usize = 2;
 
-/// Ajustes que cambian sin reiniciar la reproducción.
+/// Settings that change without restarting playback.
 pub struct VideoControl {
     pub audio: Arc<AudioInput>,
     pub looping: AtomicBool,
-    /// Si alguien usa la imagen (preview visible, emisión o grabación). Si
-    /// no, el reloj y el audio siguen pero la imagen no se decodifica.
-    pub active: Arc<AtomicBool>,
 }
 
 impl Default for VideoControl {
     fn default() -> Self {
-        Self::new(Arc::new(AtomicBool::new(true)))
+        Self {
+            audio: Arc::new(AudioInput::default()),
+            looping: AtomicBool::new(true),
+        }
     }
 }
 
-impl VideoControl {
-    pub fn new(active: Arc<AtomicBool>) -> Self {
-        Self { audio: Arc::new(AudioInput::default()), looping: AtomicBool::new(true), active }
-    }
-}
-
-/// Reproduce mientras existe; al soltarlo se detiene.
+/// Plays while it exists; dropping it stops playback.
 pub struct VideoPlayer {
     cancelled: Arc<AtomicBool>,
     control: Arc<VideoControl>,
 }
 
 impl VideoPlayer {
-    pub fn start(path: &str, slot: Arc<FrameSlot>, control: Arc<VideoControl>) -> Self {
+    /// `active`: whether anyone uses the frames. While not (hidden window, no
+    /// stream or recording) the clock and the audio keep going but images are
+    /// not decoded; when it comes back, playback resumes where it is.
+    pub fn start(
+        path: &str,
+        slot: Arc<FrameSlot>,
+        control: Arc<VideoControl>,
+        active: Arc<AtomicBool>,
+        fps: u32,
+    ) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
         let (path, stop, ctl) = (path.to_string(), cancelled.clone(), control.clone());
-        let spawned = std::thread::Builder::new().name("midulive-video".into()).spawn(move || {
-            platform::process::set_thread_qos(platform::process::ThreadQos::UserInitiated);
-            play(&path, &slot, &ctl, &stop);
-        });
+        let spawned = std::thread::Builder::new()
+            .name("midulive-video".into())
+            .spawn(move || play(&path, &slot, &ctl, &stop, &active, fps));
         if let Err(e) = spawned {
-            log::warn!("No se pudo arrancar el hilo de vídeo: {e}");
+            log::warn!("Could not start the video thread: {e}");
         }
         Self { cancelled, control }
     }
@@ -69,223 +72,392 @@ impl Drop for VideoPlayer {
     }
 }
 
-/// Duerme hasta `until` en tramos cortos. `false` si se canceló.
-fn wait_until(until: Instant, cancelled: &AtomicBool) -> bool {
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            return false;
-        }
-        let Some(left) = until.checked_duration_since(Instant::now()) else { return true };
-        std::thread::sleep(left.min(MAX_WAIT));
-    }
-}
-
-/// Cómo acabó (un tramo de) una pasada.
+/// How (a stretch of) a pass ended.
 enum PassEnd {
-    /// Llegó al final: lo que dura la pasada (`None` si no salió nada).
-    Finished(Option<Duration>),
-    /// Cambió si se usa la imagen: la pasada sigue en `at` (posición en el
-    /// archivo) con o sin imagen. `audio_at`: hasta dónde ya se entregó el audio.
+    /// Reached the end of the file. `produced`: an image or audio came out.
+    Finished { produced: bool },
+    /// Whether the frames are used changed: the pass goes on at `at` (file
+    /// position) with or without images. `audio_at`: audio delivered so far.
     Switch { at: Duration, audio_at: Duration },
-    Cancelled,
 }
 
-fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &AtomicBool) {
+fn play(
+    path: &str,
+    slot: &FrameSlot,
+    control: &VideoControl,
+    cancelled: &AtomicBool,
+    active: &AtomicBool,
+    fps: u32,
+) {
     if path.is_empty() {
         return;
     }
-    // Un disco externo que aún no se ha montado no deja la fuente vacía para
-    // siempre: se espera a que aparezca.
+    // A drive that is not mounted yet (or a file still syncing) does not leave
+    // the source empty forever: wait for it to appear.
     let mut warned = false;
     while !std::path::Path::new(path).is_file() {
         if !warned {
             warned = true;
-            log::warn!("Vídeo no encontrado: {path}; se esperará a que aparezca");
+            log::warn!("Video not found; waiting for it to appear");
         }
-        if !super::sys::sleep_unless(cancelled, Duration::from_secs(2)) {
+        if sleep_unless(cancelled, Duration::from_secs(2)) {
             return;
         }
     }
-    // Duración y audio, una vez: sin duración no se puede retomar a mitad y
-    // la imagen se decodifica siempre.
-    let (duration, has_audio) = match Pass::open(path, false).or_else(|_| Pass::open(path, true)) {
-        Ok(pass) => (pass.duration().filter(|d| *d < MAX_PTS).unwrap_or_default(), pass.has_audio()),
-        Err(_) => (Duration::ZERO, true),
-    };
-    let mut failures = 0u32;
-    let mut origin = Instant::now() + START_LEAD;
-    let mut resume: Option<(Duration, Duration)> = None;
-    while !cancelled.load(Ordering::Relaxed) {
-        // El primer fotograma da el tamaño de la fuente, y un vídeo sin bucle
-        // que está a punto de acabar deja su último fotograma.
-        let needs_image = || {
-            duration.is_zero()
-                || control.active.load(Ordering::Relaxed)
-                || slot.generation() == 0
-                || (!control.looping.load(Ordering::Relaxed)
-                    && duration.saturating_sub(origin.elapsed()) <= Duration::from_millis(300))
-        };
-        let with_video = needs_image();
-        let (start, audio_from) = resume.take().unwrap_or_default();
-        let end = if !start.is_zero() && start >= duration && !duration.is_zero() {
-            PassEnd::Finished(Some(duration))
-        } else if !with_video && !has_audio {
-            wait_inactive(origin, duration, &needs_image, cancelled)
-        } else {
-            match Pass::open(path, with_video) {
-                Ok(mut pass) => {
-                    if !pass.seek(start) {
-                        log::warn!("Vídeo {path}: no se pudo saltar a {:.2} s", start.as_secs_f64());
-                    }
-                    run_pass(&mut pass, origin, audio_from, slot, control, cancelled, &needs_image, with_video)
-                }
-                Err(error) => {
-                    if failures == 0 {
-                        log::warn!("{error}");
-                    }
-                    PassEnd::Finished(None)
+    let asset = loop {
+        match Asset::open(path) {
+            Ok(asset) => break asset,
+            Err(e) => {
+                log::warn!("Could not open the video: {e}");
+                if sleep_unless(cancelled, Duration::from_secs(5)) {
+                    return;
                 }
             }
+        }
+    };
+    // An absurd duration (damaged file) would overflow `origin + duration`:
+    // it is treated as unknown.
+    let duration = asset
+        .duration()
+        .filter(|d| !d.is_zero() && d.as_secs_f64() < MAX_DURATION_SECS)
+        .unwrap_or_default();
+    // With an unknown duration a pass can't resume midway: always with images,
+    // and the pass is not cut even if nobody uses the frames.
+    let always = AtomicBool::new(true);
+    let active = if duration.is_zero() { &always } else { active };
+    let has_audio = asset.has_audio();
+    let mut origin = super::sys::video_ticks(Instant::now(), fps).2;
+    let mut failures = 0;
+    // Where the current pass continues after a switch (position, audio delivered).
+    let mut resume: Option<(Duration, Duration)> = None;
+    while !cancelled.load(Ordering::Relaxed) {
+        if let Some(ahead) = origin.checked_duration_since(Instant::now())
+            && ahead > VIDEO_LEAD
+        {
+            std::thread::sleep((ahead - VIDEO_LEAD).min(MAX_WAIT));
+            continue;
+        }
+        let with_video = active.load(Ordering::Relaxed);
+        let (start, audio_from) = resume.take().unwrap_or_default();
+        let end = if !start.is_zero() && start >= duration {
+            PassEnd::Finished { produced: true }
+        } else if !with_video && !has_audio {
+            wait_inactive(origin, duration, active, cancelled)
+        } else {
+            match open(&asset, start, with_video) {
+                Some(pass) => run_pass(
+                    &pass, origin, audio_from, slot, control, cancelled, active, with_video,
+                ),
+                None => PassEnd::Finished { produced: false },
+            }
         };
-        let length = match end {
-            PassEnd::Cancelled => return,
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        match end {
             PassEnd::Switch { at, audio_at } => {
-                let now = if needs_image() { "se retoma" } else { "deja de decodificarse" };
-                log::info!("Vídeo: la imagen {now} en {:.2} s", at.as_secs_f64());
+                let now = if active.load(Ordering::Relaxed) {
+                    "resumes"
+                } else {
+                    "stops being decoded"
+                };
+                log::info!("Video: the image {now} at {:.2} s", at.as_secs_f64());
                 resume = Some((at, audio_at));
                 continue;
             }
-            // Retomada a mitad, puede no quedar nada que leer: no es un fallo.
-            PassEnd::Finished(None) if !start.is_zero() => duration,
-            PassEnd::Finished(None) => {
-                // Un archivo que no se puede leer ahora puede volver: se
-                // reintenta cada vez más espaciado (hasta 30 s).
+            // Resumed midway, there may be nothing left to read: not a failure.
+            PassEnd::Finished { produced: false } if start.is_zero() => {
+                // A file that can't be read now may come back: retry more and
+                // more spaced (up to 30 s) instead of freezing the source.
                 failures += 1;
-                let wait = Duration::from_secs((1u64 << failures.min(5)).min(30));
-                if !super::sys::sleep_unless(cancelled, wait) {
-                    return;
+                if failures == 3 {
+                    log::warn!("Could not play the video; will keep retrying");
                 }
-                origin = Instant::now() + START_LEAD;
-                continue;
+                if failures >= 3 {
+                    let wait = Duration::from_secs((1u64 << (failures - 3).min(5)).min(30));
+                    if sleep_unless(cancelled, wait) {
+                        return;
+                    }
+                    origin = super::sys::video_ticks(Instant::now(), fps).2;
+                    continue;
+                }
             }
-            PassEnd::Finished(Some(length)) => length,
-        };
-        if failures > 0 {
-            log::info!("Vídeo {path}: reproducción recuperada");
-            failures = 0;
+            PassEnd::Finished { produced: true } if failures >= 3 => {
+                log::info!("Video playback recovered");
+                failures = 0;
+            }
+            PassEnd::Finished { .. } => failures = 0,
         }
-        // Sin bucle: se queda el último fotograma hasta que se active o se quite la fuente.
+        // Without looping: the last frame stays until looping is on again or
+        // the source is removed.
         let paused = !control.looping.load(Ordering::Relaxed);
         while !control.looping.load(Ordering::Relaxed) {
-            if !super::sys::sleep_unless(cancelled, Duration::from_millis(50)) {
+            if sleep_unless(cancelled, Duration::from_millis(50)) {
                 return;
             }
         }
-        // La vuelta empieza justo donde acaba la anterior; si ya vamos tarde, desde ahora.
-        let next = origin + length;
+        // The next turn starts right where the last one ends; if late, from now.
+        let next = origin + duration;
         let now = Instant::now();
-        origin = if paused || length.is_zero() || now.saturating_duration_since(next) > Duration::from_millis(250) {
-            now + START_LEAD
+        origin = if paused
+            || duration.is_zero()
+            || now.saturating_duration_since(next) > Duration::from_millis(250)
+        {
+            super::sys::video_ticks(now, fps).2
         } else {
             next
         };
     }
 }
 
-/// Sin imagen que decodificar ni audio: sólo corre el reloj hasta el final de
-/// la pasada o hasta que vuelva a usarse la imagen.
-fn wait_inactive(origin: Instant, duration: Duration, needs_image: &impl Fn() -> bool, cancelled: &AtomicBool) -> PassEnd {
+/// Sleeps in short steps; `true` if cancelled meanwhile.
+fn sleep_unless(cancelled: &AtomicBool, total: Duration) -> bool {
+    let deadline = Instant::now() + total;
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
+/// No image to decode and no audio: only the clock runs until the end of the
+/// pass or until the frames are used again.
+fn wait_inactive(
+    origin: Instant,
+    duration: Duration,
+    active: &AtomicBool,
+    cancelled: &AtomicBool,
+) -> PassEnd {
     while !cancelled.load(Ordering::Relaxed) {
-        let elapsed = Instant::now().saturating_duration_since(origin);
-        if needs_image() {
-            return PassEnd::Switch { at: elapsed, audio_at: elapsed };
+        let elapsed = origin.elapsed();
+        if active.load(Ordering::Relaxed) {
+            return PassEnd::Switch {
+                at: elapsed,
+                audio_at: elapsed,
+            };
         }
         if elapsed >= duration {
-            return PassEnd::Finished(Some(duration));
+            break;
         }
         std::thread::sleep(MAX_WAIT);
     }
-    PassEnd::Cancelled
+    PassEnd::Finished { produced: true }
 }
 
-/// Reproduce (lo que queda de) una pasada con el reloj empezando en `origin`.
-/// El audio anterior a `audio_from` ya se entregó y se salta. Si cambia si se
-/// usa la imagen (distinto de `with_video`), se para para seguir en otro
-/// lector (ver `PassEnd::Switch`).
+/// Reader from `start` (file position), with images only if `with_video`.
+fn open(asset: &Asset, start: Duration, with_video: bool) -> Option<Reader> {
+    // Interleaved float32 PCM at 48 kHz stereo: the mixer's format.
+    match asset.reader(start, with_video, SAMPLE_RATE, CHANNELS as u32) {
+        Ok(pass) => Some(pass),
+        Err(error) => {
+            log::warn!("Could not read the video: {error}");
+            None
+        }
+    }
+}
+
+/// The frame as a pixel buffer for the compositor.
+fn image(sample: &VideoSample) -> Option<platform::cv::PixelBuffer> {
+    let (width, height) = sample.size();
+    bgra_image(width, height, |data, stride| {
+        sample.copy_bgra(data, stride).is_ok()
+    })
+}
+
+/// Plays (what is left of) a pass with the clock starting at `origin`. Audio
+/// before `audio_from` was already delivered and is skipped. If whether the
+/// frames are used changes (`active` differs from `with_video`), it stops to
+/// continue in another reader (see `PassEnd::Switch`).
 #[allow(clippy::too_many_arguments)]
 fn run_pass(
-    pass: &mut Pass,
+    pass: &Reader,
     origin: Instant,
     audio_from: Duration,
     slot: &FrameSlot,
     control: &VideoControl,
     cancelled: &AtomicBool,
-    needs_image: &impl Fn() -> bool,
+    active: &AtomicBool,
     with_video: bool,
 ) -> PassEnd {
-    let mut end = Duration::ZERO;
+    let mut next_frame = pass.next_video();
+    let mut audio: Vec<f32> = Vec::new();
+    let mut audio_pos = 0usize; // samples (not frames) of `audio` already delivered
+    let mut audio_at = audio_from; // time of the first pending frame of `audio`
+    let mut audio_done = !pass.has_audio();
     let mut produced = false;
-    let mut last_video: Option<Duration> = None;
-    let mut frame_step = Duration::from_millis(33);
-    let mut audio_at = audio_from;
-    while let Some(sample) = pass.next() {
-        if cancelled.load(Ordering::Relaxed) {
-            return PassEnd::Cancelled;
+    let frame_secs = 1.0 / SAMPLE_RATE as f64;
+    while !cancelled.load(Ordering::Relaxed) {
+        if active.load(Ordering::Relaxed) != with_video {
+            let at = origin.elapsed();
+            return PassEnd::Switch {
+                at,
+                audio_at: audio_at.max(at),
+            };
         }
-        if needs_image() != with_video {
-            let at = Instant::now().saturating_duration_since(origin);
-            return PassEnd::Switch { at, audio_at: audio_at.max(at) };
+        let elapsed = origin.elapsed();
+        // Audio: deliver what falls before `elapsed + AUDIO_LEAD`.
+        let horizon = elapsed + AUDIO_LEAD;
+        while !audio_done {
+            if audio_pos >= audio.len() {
+                match pass.next_audio() {
+                    Some(sample) => {
+                        audio_at = sample.pts;
+                        let keep_from = elapsed
+                            .saturating_sub(Duration::from_secs_f64(
+                                BLOCK_FRAMES as f64 * frame_secs,
+                            ))
+                            .max(audio_from);
+                        let length = ((sample.data.len() / CHANNELS) as f64 * frame_secs)
+                            .min(MAX_DURATION_SECS);
+                        if audio_at.saturating_add(Duration::from_secs_f64(length)) <= keep_from {
+                            continue;
+                        }
+                        audio = sample.data;
+                        audio_pos = 0;
+                        if audio_at < keep_from {
+                            let frames =
+                                ((keep_from - audio_at).as_secs_f64() / frame_secs) as usize;
+                            audio_pos = (frames * CHANNELS).min(audio.len()) & !1;
+                            audio_at +=
+                                Duration::from_secs_f64((audio_pos / CHANNELS) as f64 * frame_secs);
+                        }
+                        continue;
+                    }
+                    None => {
+                        audio_done = true;
+                        break;
+                    }
+                }
+            }
+            if audio_at >= horizon {
+                break;
+            }
+            let frames_due = ((horizon - audio_at).as_secs_f64() / frame_secs).ceil() as usize;
+            let take = (frames_due * CHANNELS).min(audio.len() - audio_pos) & !1;
+            if take == 0 {
+                break;
+            }
+            control.audio.push_interleaved(
+                &audio[audio_pos..audio_pos + take],
+                CHANNELS,
+                origin.checked_add(audio_at),
+            );
+            audio_pos += take;
+            audio_at = audio_at.saturating_add(Duration::from_secs_f64(
+                (take / CHANNELS) as f64 * frame_secs,
+            ));
+            produced = true;
         }
-        match sample {
-            Sample::Video { pts, image } => {
-                let pts = pts.min(MAX_PTS);
-                if let Some(previous) = last_video
-                    && pts > previous
-                {
-                    frame_step = (pts - previous).min(Duration::from_millis(200));
-                }
-                last_video = Some(pts);
-                end = end.max(pts + frame_step);
-                let due = origin + pts;
-                if Instant::now().saturating_duration_since(due) > LATE {
-                    continue;
-                }
-                if !wait_until(due, cancelled) {
-                    return PassEnd::Cancelled;
-                }
-                slot.publish(image);
+        // If the reader stalls, serve the PCM first and skip images already
+        // replaced. Bounds the video work between two audio deliveries.
+        let video_budget = Instant::now() + Duration::from_millis(5);
+        while let Some(sample) = next_frame.take() {
+            let time = sample.pts;
+            if time > origin.elapsed() + VIDEO_LEAD {
+                next_frame = Some(sample);
+                break;
+            }
+            next_frame = pass.next_video();
+            if next_frame
+                .as_ref()
+                .is_none_or(|next| next.pts > origin.elapsed())
+                && let Some(image) = image(&sample)
+                && let Some(when) = origin.checked_add(time)
+            {
+                slot.schedule(when, image);
                 produced = true;
             }
-            Sample::Audio { pts, samples, rate, channels } => {
-                let pts = pts.min(MAX_PTS);
-                let channels = channels as usize;
-                let frames = samples.len() / channels.max(1);
-                if frames == 0 {
-                    continue;
-                }
-                let length = Duration::from_secs_f64(frames as f64 / f64::from(rate));
-                end = end.max(pts + length);
-                // Ya entregado en el tramo anterior (al retomar a mitad).
-                if pts + length <= audio_from {
-                    produced = true;
-                    continue;
-                }
-                let due = origin + pts;
-                if !wait_until(due.checked_sub(AUDIO_LEAD).unwrap_or(due), cancelled) {
-                    return PassEnd::Cancelled;
-                }
-                control.audio.push_resampled(frames, rate, Some(due), |i| {
-                    let frame = &samples[i * channels..];
-                    if channels == 1 { [frame[0]; 2] } else { [frame[0], frame[1]] }
-                });
-                audio_at = audio_at.max(pts + length);
-                produced = true;
+            if Instant::now() >= video_budget {
+                break;
             }
         }
+        if next_frame.is_none() && audio_done {
+            break;
+        }
+        // Sleep until the next thing is due (a frame or a block of audio).
+        let mut wake = MAX_WAIT;
+        if let Some(sample) = &next_frame {
+            wake = wake.min(sample.pts.saturating_sub(elapsed + VIDEO_LEAD));
+        }
+        if !audio_done {
+            // Refill when the audio delivered ahead drops below `AUDIO_REFILL`
+            // (it is delivered up to `AUDIO_LEAD`).
+            wake = wake.min(audio_at.saturating_sub(origin.elapsed() + AUDIO_REFILL));
+        }
+        std::thread::sleep(wake.max(Duration::from_millis(1)));
     }
-    // Espera a que acabe el último fotograma antes de la siguiente vuelta.
-    if produced && !wait_until(origin + end, cancelled) {
-        return PassEnd::Cancelled;
+    if let Some(error) = pass.finish() {
+        log::warn!("Error reading the video: {error}");
     }
-    PassEnd::Finished(produced.then_some(end))
+    PassEnd::Finished { produced }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plays_frames_and_audio_from_a_file() {
+        let dir = std::env::temp_dir().join(format!("midulive-player-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.mp4");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x90:rate=30:duration=1",
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+            ])
+            .args([
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&path)
+            .status()
+            .is_ok_and(|status| status.success());
+        if !made {
+            return; // No ffmpeg on this machine.
+        }
+        let slot = Arc::new(FrameSlot::default());
+        let control = Arc::new(VideoControl::default());
+        control.looping.store(false, Ordering::Relaxed);
+        let active = Arc::new(AtomicBool::new(true));
+        let player = VideoPlayer::start(
+            path.to_str().unwrap(),
+            slot.clone(),
+            control.clone(),
+            active,
+            30,
+        );
+        // Generous under a loaded test run: the first pass also starts Media Foundation.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let frame = loop {
+            slot.present_through(Instant::now());
+            match slot.get() {
+                Some(frame) => break Some(frame),
+                None if Instant::now() >= deadline => break None,
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        drop(player);
+        assert!(frame.is_some(), "no frame published");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -3946,7 +3946,6 @@ dependencies = [
  "crossbeam-channel",
  "dirs 7.0.0",
  "dispatch2",
- "embed-resource",
  "getrandom 0.3.4",
  "gpui-kit",
  "gpui-pre",
@@ -3954,6 +3953,7 @@ dependencies = [
  "image",
  "log",
  "midulive-platform",
+ "midulive-platform-windows",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -3971,7 +3971,6 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "webpki-roots",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4000,8 +3999,16 @@ dependencies = [
  "objc2-video-toolbox",
  "objc2-vision",
  "objc2-web-kit",
+]
+
+[[package]]
+name = "midulive-platform-windows"
+version = "0.1.0"
+dependencies = [
+ "log",
  "webview2-com",
  "windows 0.62.2",
+ "windows-core 0.62.2",
  "windows-numerics 0.3.1",
  "windows-sys 0.61.2",
 ]

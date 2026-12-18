@@ -89,11 +89,20 @@ pub fn request(key: &str, canvases: &[CanvasInfo]) -> Result<Plan> {
     plan(config, key, canvases)
 }
 
+fn sysctl_string(name: &str) -> Option<String> {
+    platform::process::sysctl_string(name)
+}
+
+fn sysctl_u64(name: &str) -> Option<u64> {
+    platform::process::sysctl_u64(name)
+}
+
 fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
-    use platform::system;
-    let cpu = system::cpu_name().unwrap_or_else(|| if cfg!(target_os = "macos") { "Apple Silicon".into() } else { "Unknown".into() });
-    let (total, free) = system::memory();
-    let (physical_cores, logical_cores) = system::cpu_cores();
+    let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
+    let total = sysctl_u64("hw.memsize").unwrap_or(0);
+    let free = sysctl_u64("vm.page_free_count").unwrap_or(0).saturating_mul(sysctl_u64("hw.pagesize").unwrap_or(16384));
+    #[cfg(windows)]
+    let (os_version_string, release) = (sysctl_string("kern.osproductversion").unwrap_or_default(), "unknown");
     #[cfg(target_os = "macos")]
     let (os_version_string, release) = objc2::rc::autoreleasepool(|_| {
         let info = objc2_foundation::NSProcessInfo::processInfo();
@@ -106,8 +115,6 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
         };
         (info.operatingSystemVersionString().to_string(), release)
     });
-    #[cfg(windows)]
-    let (os_version_string, release) = (system::os_version(), "unknown");
     let (gpus, gpu_index) = gpus(&cpu);
     json!({
         "service": "IVS",
@@ -120,8 +127,8 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
         },
         "capabilities": {
             "cpu": {
-                "physical_cores": physical_cores,
-                "logical_cores": logical_cores,
+                "physical_cores": sysctl_u64("hw.physicalcpu").or_else(|| sysctl_u64("hw.logicalcpu")).unwrap_or(1),
+                "logical_cores": sysctl_u64("hw.logicalcpu").unwrap_or(1),
                 "speed": null,
                 "name": cpu,
             },
@@ -129,7 +136,7 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
             "gaming_features": null,
             "system": {
                 "version": os_version_string,
-                "name": system::os_name(),
+                "name": if cfg!(windows) { "Windows" } else { "macOS" },
                 "build": 0,
                 "release": release,
                 "revision": "",

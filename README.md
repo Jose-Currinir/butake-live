@@ -64,6 +64,11 @@ Or by hand:
 
 Requires macOS 14 or later on Apple Silicon.
 
+### Windows
+
+The experimental Windows backend targets Windows 10 version 2004 or later (x64).
+See the [build instructions](docs/WINDOWS.md) and [hardware test guide](docs/WINDOWS-PRUEBAS.md).
+
 ## Build from source
 
 ```sh

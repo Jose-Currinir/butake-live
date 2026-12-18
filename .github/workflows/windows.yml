@@ -38,12 +38,12 @@ jobs:
       - name: Pruebas
         run: |
           $env:PATH = "C:\Program Files\NASM;$env:PATH"
-          cargo test --workspace --locked -- --test-threads=4
+          cargo test -p midulive -p midulive-platform-windows --locked -- --test-threads=4
 
       - name: Release
         run: |
           $env:PATH = "C:\Program Files\NASM;$env:PATH"
-          cargo build --release --locked
+          ./scripts/package.ps1
 
       # Arranca la app y comprueba que sigue viva a los 15 s (sin ventana de consola).
       - name: Arranque
@@ -89,3 +89,5 @@ jobs:
             target/release/midulive.exe
             dist/*-setup.exe
             dist/*-setup.exe.sha256
+            dist/*.zip
+            dist/*.zip.sha256

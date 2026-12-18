@@ -1,12 +1,8 @@
-//! Utilidades comunes: reloj de vídeo, esperas cancelables y, en macOS, los
-//! tipos de CoreFoundation / CoreVideo.
+//! Utilidades comunes sobre CoreFoundation / CoreVideo.
 
 #[cfg(target_os = "macos")]
 pub use platform::cf::{as_cfdict, dict, set_bool};
-#[cfg(target_os = "macos")]
 pub use platform::cv::{BufferPool, ColorMatrix, PixelBuffer};
-#[cfg(windows)]
-pub use platform::cv::PixelBuffer;
 
 /// Rejilla común de presentación. Calcula cada límite desde el origen para que
 /// 60 fotogramas duren exactamente un segundo, también tras horas de emisión.
@@ -23,6 +19,7 @@ pub fn video_ticks(at: std::time::Instant, fps: u32) -> (u64, std::time::Instant
 
 /// Espera `total` en pasos de 100 ms para atender pronto una cancelación.
 /// `false` si se canceló antes de acabar.
+#[cfg(target_os = "macos")]
 pub fn sleep_unless(cancelled: &std::sync::atomic::AtomicBool, total: std::time::Duration) -> bool {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -44,11 +41,13 @@ pub fn now_ns() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
-#[cfg(target_os = "macos")]
 /// ¿La imagen es negra (o casi)? Muestrea una rejilla de 48×27 puntos del plano
 /// de luma (NV12) o de los colores (BGRA): barato, sólo para avisos.
 pub fn is_black(frame: &PixelBuffer) -> bool {
+    #[cfg(target_os = "macos")]
     use objc2_core_video::kCVPixelFormatType_32BGRA;
+    #[cfg(windows)]
+    use platform::cv::formats::kCVPixelFormatType_32BGRA;
     let (w, h) = (frame.width(), frame.height());
     if w == 0 || h == 0 {
         return false;
@@ -78,24 +77,4 @@ pub fn is_black(frame: &PixelBuffer) -> bool {
         }
     }
     true
-}
-
-/// ¿La imagen es negra (o casi)? Misma rejilla de 48×27 puntos que en macOS,
-/// sobre los BGRA en memoria.
-#[cfg(windows)]
-pub fn is_black(frame: &PixelBuffer) -> bool {
-    let (w, h) = (frame.width() as usize, frame.height() as usize);
-    if w == 0 || h == 0 {
-        return false;
-    }
-    // Copia la imagen a la memoria: lento, pero sólo se pide para el aviso
-    // de imagen negra, no por frame.
-    let Some(bgra) = frame.read_bgra() else { return false };
-    (0..27).all(|j| {
-        (0..48).all(|i| {
-            let (x, y) = ((2 * i + 1) * w / 96, (2 * j + 1) * h / 54);
-            let p = (y * w + x) * 4;
-            bgra.get(p..p + 3).is_none_or(|px| px.iter().all(|&c| c <= 30))
-        })
-    })
 }

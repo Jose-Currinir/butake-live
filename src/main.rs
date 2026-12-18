@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright © 2026 Miguel Ángel Durán (midudev). Additional terms under
 // section 7 of the license (attribution, trademarks): see NOTICE.md.
-//! Midulive: alternativa nativa a OBS para macOS y Windows. Todo el código `unsafe` (FFI con
+//! Midulive: alternativa nativa a OBS para macOS. Todo el código `unsafe` (FFI con
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
-// En Windows, sin consola en las versiones de release (sí en debug, para ver el registro).
+// A release build on Windows opens no console window next to the app.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-// En Windows aún no se usan el recorte de fondo ni algunos módulos sólo de
-// macOS: compilan, pero nadie los llama (ver docs/WINDOWS.md).
-#![cfg_attr(windows, allow(dead_code))]
+
+// The Windows backend exposes the same `platform::…` API as the macOS crate.
+#[cfg(windows)]
+extern crate platform_windows as platform;
 
 #[macro_use]
 mod i18n;
@@ -22,6 +23,17 @@ mod twitch;
 mod update;
 mod youtube;
 mod ui;
+
+/// Pool de autorelease de Objective-C en macOS; en Windows sólo ejecuta `f`.
+#[cfg(target_os = "macos")]
+pub fn autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f())
+}
+
+#[cfg(windows)]
+pub fn autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
 
 fn main() {
     // WebKit (fuentes de navegador) usa en este proceso su propio asignador, cuyo
@@ -39,13 +51,24 @@ fn main() {
     if std::env::var_os("Malloc").is_none() {
         relaunch_with_env("Malloc", "1");
     }
+    // The command line modes print to the terminal that started them.
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--selftest" || a == "--import-obs") {
+        platform::process::attach_parent_console();
+    }
     logging::init();
+    // A panic is logged by the hook; a native crash (access violation in a
+    // driver or COM call) leaves a minidump next to the log instead.
+    #[cfg(windows)]
+    if let Some(dir) = logging::path().and_then(std::path::Path::parent) {
+        platform::crash::write_crash_dumps(dir, logging::flush);
+    }
     log::info!(
         "Midulive {} · {} {} · {}",
         env!("CARGO_PKG_VERSION"),
-        platform::system::os_name(),
-        platform::system::os_version(),
-        platform::system::cpu_name().unwrap_or_default(),
+        if cfg!(windows) { "Windows" } else { "macOS" },
+        platform::process::sysctl_string("kern.osproductversion").unwrap_or_default(),
+        platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
     );
     let args: Vec<String> = std::env::args().collect();
     if flag(&args, update::FINISH_FLAG) {
@@ -54,50 +77,32 @@ fn main() {
         std::process::exit(code);
     }
     if flag(&args, "--import-obs") {
-        // Windows: la app no tiene consola; el resultado va a la de quien la lanzó.
-        #[cfg(windows)]
-        platform::process::attach_parent_console();
         std::process::exit(obs_import::cli(&args));
     }
-    // Windows: la app no tiene consola; la prueba escribe en la de quien la lanzó.
-    #[cfg(windows)]
-    if flag(&args, "--selftest") {
-        platform::process::attach_parent_console();
-        let code = selftest::run(&args);
-        logging::flush();
-        std::process::exit(code);
-    }
-    #[cfg(target_os = "macos")]
     if flag(&args, "--selftest") {
         // La prueba corre en un hilo; el principal atiende el run loop como en la app real
         // (AVFoundation lo necesita para entregar muestras).
         std::thread::spawn(move || std::process::exit(selftest::run(&args)));
-        // Las fuentes de navegador necesitan NSApplication (sin icono en el Dock).
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+        #[cfg(target_os = "macos")]
+        run_main_loop();
+        #[cfg(windows)]
+        loop {
+            std::thread::park();
         }
-        objc2_core_foundation::CFRunLoop::run();
+        #[allow(unreachable_code)]
         return;
     }
-    // Windows: una sola copia abierta (cámara, puertos de inicio de sesión y
-    // config.json son de una). La segunda trae la primera al frente y se cierra.
+    // macOS keeps one instance through LaunchServices; on Windows a second
+    // launch brings the open window forward and exits.
     #[cfg(windows)]
-    let _instance = match platform::process::single_instance(INSTANCE_MUTEX) {
-        Some(lock) => lock,
-        None => {
-            log::info!("Midulive ya está abierta: se trae al frente");
-            platform::process::focus_window(ui::WINDOW_TITLE);
-            logging::flush();
-            return;
-        }
+    let Some(_instance) = platform::process::SingleInstance::acquire("Midulive.App") else {
+        let shown = platform::process::activate_other_instance();
+        log::info!("Midulive is already running (window brought forward: {shown})");
+        logging::flush();
+        return;
     };
     ui::run();
 }
-
-/// Nombre del candado de instancia única.
-#[cfg(windows)]
-pub const INSTANCE_MUTEX: &str = "Midulive.Instance";
 
 /// ¿Está la opción `name` entre los argumentos?
 fn flag(args: &[String], name: &str) -> bool {
@@ -107,6 +112,17 @@ fn flag(args: &[String], name: &str) -> bool {
 /// El valor de la opción `name` (el argumento que la sigue).
 fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+}
+
+/// Runs the AppKit main run loop for `--selftest` (AVFoundation needs it to deliver samples).
+#[cfg(target_os = "macos")]
+fn run_main_loop() {
+    // Las fuentes de navegador necesitan NSApplication (sin icono en el Dock).
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+    }
+    objc2_core_foundation::CFRunLoop::run();
 }
 
 #[cfg(target_os = "macos")]

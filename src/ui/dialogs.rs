@@ -109,17 +109,10 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                 this.update_in(cx, |m, window, cx| {
                     if !is_supported_video(&path) {
                         window.push_notification(
-                            Notification::warning(if cfg!(windows) {
-                                tr(
-                                    "Windows reproduce MP4, MOV, M4V, MKV, WMV y AVI. Convierte el archivo a uno de esos formatos.",
-                                    "Windows plays MP4, MOV, M4V, MKV, WMV and AVI. Convert the file to one of those formats.",
-                                )
-                            } else {
-                                tr(
-                                    "macOS sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos.",
-                                    "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats.",
-                                )
-                            })
+                            Notification::warning(tr(
+                                "macOS sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos.",
+                                "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats.",
+                            ))
                             .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
                             cx,
                         );
@@ -171,11 +164,10 @@ fn name_from_file(path: &std::path::Path, fallback: &str) -> String {
     path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(fallback.into())
 }
 
-/// Contenedores que el sistema sabe abrir (AVFoundation o Media Foundation).
+/// Contenedores que AVFoundation sabe abrir.
 fn is_supported_video(path: &std::path::Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2")
-        || (cfg!(windows) && matches!(ext.as_str(), "mkv" | "wmv" | "asf" | "avi"))
 }
 
 /// Una pantalla tal y como se ofrece para elegirla.
@@ -1156,8 +1148,7 @@ impl SourceEditor {
                             .child(Input::new(&fields.size[1]).prefix(div().text_xs().child(tr("Al", "H"))))
                             .child(fps),
                     )
-                    // En Windows la página sólo entrega imagen cuando cambia: no hace falta.
-                    .when(cfg!(target_os = "macos"), |el| el.child(
+                    .child(
                         flag("browser-adaptive", browser.adaptive_fps, cx, |this, on, _, cx| {
                             this.change(cx, |source| {
                                 let SourceKind::Browser(b) = &mut source.kind else { return false };
@@ -1166,19 +1157,12 @@ impl SourceEditor {
                             })
                         })
                         .label(tr("Reducir FPS si no hay cambios", "Reduce FPS when idle")),
-                    ))
+                    )
                     .child(hint(
-                        if cfg!(windows) {
-                            tr(
-                                "Sólo se carga mientras la fuente se ve, y sólo entrega imagen cuando la página cambia. Intro aplica los cambios.",
-                                "Only loaded while the source is visible, and only delivers a picture when the page changes. Enter applies changes.",
-                            )
-                        } else {
-                            tr(
-                                "Sólo se carga mientras la fuente se ve y sólo se captura si hay preview o emisión. Intro aplica los cambios.",
-                                "Only loaded while the source is visible, and only captured when there is a preview or stream. Enter applies changes.",
-                            )
-                        },
+                        tr(
+                            "Sólo se carga mientras la fuente se ve y sólo se captura si hay preview o emisión. Intro aplica los cambios.",
+                            "Only loaded while the source is visible, and only captured when there is a preview or stream. Enter applies changes.",
+                        ),
                         app,
                     )),
                 app,
@@ -1218,8 +1202,7 @@ impl SourceEditor {
                 app,
             ),
         ];
-        // Quitar el fondo usa Vision (macOS); en Windows aún no existe.
-        if kind.supports_background_removal() && cfg!(target_os = "macos") {
+        if kind.supports_background_removal() {
             rows.push(row(
                 tr("Fondo", "Background"),
                 v_flex()
@@ -1806,16 +1789,8 @@ impl Render for SourceEditor {
                         .child(hint(crop_hint, app))
                         .child(hint(
                             tr(
-                                if cfg!(windows) {
-                                    "En el preview: arrastra los tiradores laterales, o Alt + esquina."
-                                } else {
-                                    "En el preview: arrastra los tiradores laterales, o ⌥ + esquina."
-                                },
-                                if cfg!(windows) {
-                                    "In the preview: drag the side handles, or Alt + corner."
-                                } else {
-                                    "In the preview: drag the side handles, or ⌥ + corner."
-                                },
+                                "En el preview: arrastra los tiradores laterales, o ⌥ + esquina.",
+                                "In the preview: drag the side handles, or ⌥ + corner.",
                             ),
                             app,
                         )),

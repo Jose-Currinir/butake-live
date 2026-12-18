@@ -9,7 +9,7 @@ Guía para la primera prueba en un Windows real. Ve en orden: cada bloque usa lo
 Elige una opción:
 
 - **Instalador del CI** (lo más fácil): en GitHub, pestaña *Actions* → flujo *Windows* → la última ejecución en verde → artefacto `midulive-windows`. Dentro está `Midulive-X.Y.Z-windows-x64-setup.exe`.
-- **Compilarla tú**: sigue «Compilar en Windows» en [WINDOWS.md](WINDOWS.md) y luego `scripts\package-windows.ps1`.
+- **Compilarla tú**: sigue «Compilar en Windows» en [WINDOWS.md](WINDOWS.md) y luego `scripts\package.ps1 (ZIP portátil)`.
 
 Para iniciar sesión con Twitch y YouTube, la compilación necesita las credenciales de `.env.local` (ver el README). Un instalador del CI sin ellas abre igual, pero no puede iniciar sesión.
 
@@ -27,7 +27,7 @@ En PowerShell, en la carpeta de instalación (`%LOCALAPPDATA%\Programs\Midulive`
 
 1. Ejecuta el instalador. SmartScreen avisará porque no va firmado: «Más información» → «Ejecutar de todas formas». **Esperado**: no pide permisos de administrador, no pregunta el idioma (usa el de Windows), está en español y no obliga a aceptar la licencia.
 2. Abre Midulive desde el menú Inicio. **Esperado**: ventana con el icono de Midulive, sin ventana de consola.
-3. Pulsa «Midulive» arriba a la izquierda → Acerca de. **Esperado**: versión, autoría de midudev y enlace al código fuente. En el mismo menú, «Buscar actualizaciones…» responde.
+3. Pulsa «Midulive» arriba a la izquierda → Acerca de. **Esperado**: versión, autoría de midudev y enlace al código fuente.
 4. Cierra y vuelve a abrir. **Esperado**: conserva el tamaño de la ventana y los ajustes.
 5. Con la app abierta, ábrela otra vez desde el menú Inicio. **Esperado**: no se abre una segunda; la que ya estaba pasa al frente (también si estaba minimizada). En la barra de tareas y en Alt+Tab se llama «Midulive».
 
@@ -53,7 +53,7 @@ En PowerShell, en la carpeta de instalación (`%LOCALAPPDATA%\Programs\Midulive`
 
 1. Añade tu cámara. **Esperado**: imagen en movimiento y con los colores bien (ni azulada ni al revés). En el registro, la línea de la cámara dice un formato cercano a la altura del lienzo (por ejemplo 1280×720 a 30 fps con un lienzo de 720p), no siempre el máximo.
 1b. Minimiza la app 40 segundos sin emitir. **Esperado**: la luz de la cámara se apaga a los ~30 s y vuelve a encenderse (con imagen) al restaurar la ventana.
-2. Dale forma de círculo y borde. **Esperado**: se ve recortada y con borde.
+2. Dale forma de círculo y borde. **Esperado**: se ve recortada y con borde. Activa «Quitar el fondo» y comprueba los bordes de la persona en movimiento, en el preview y en el MP4. Repite con un vídeo local.
 3. Añade una imagen PNG con transparencia. **Esperado**: los bordes transparentes no salen negros.
 4. Añade un vídeo `.mp4` con sonido. **Esperado**: se reproduce en bucle, suena (vúmetro), y al silenciarlo deja de sonar. Desactiva el bucle: **esperado** que se quede en el último fotograma.
 5. Añade un texto con un emoji (🔥). **Esperado**: el emoji sale en color. Edita el texto letra a letra. **Esperado**: no parpadea ni desaparece mientras escribes.
@@ -115,8 +115,8 @@ En PowerShell, en la carpeta de instalación (`%LOCALAPPDATA%\Programs\Midulive`
 5. En el panel de rendimiento, mira los fps y los fotogramas retrasados. **Esperado**: fps cerca de 60 y retrasados en 0 o casi. Si tu monitor es de 120 o 144 Hz, captura esa pantalla y confirma que siguen cerca de 60.
 6. Con una escena quieta (solo una imagen y un texto) y sin emitir, mira el uso de GPU. **Esperado**: muy bajo, porque no se vuelve a dibujar lo que no cambia.
 6b. Captura una pantalla 4K (o con texto pequeño) en un lienzo de 720p. **Esperado**: el texto se ve suave, sin escalones ni brillos al moverse. Si en el registro aparece «Sombreador con muestreo de área no disponible», apúntalo.
-6c. Si tu portátil tiene dos tarjetas gráficas: Ajustes → Vídeo → «Tarjeta gráfica», elige la dedicada y reabre la app. **Esperado**: el panel de GPU dice esa tarjeta en «Composición» y la codificación usa su codificador.
-6d. Activa el «Ahorro de batería» de Windows. **Esperado**: el panel de GPU lo avisa.
+6c. Con dos GPU, comprueba qué adaptador utiliza el compositor y si Media Foundation utiliza el mismo para codificar.
+6d. Compara el consumo con y sin preview usando `--selftest --no-preview`.
 6e. Con «Preview ahorrador» activado y el vídeo a 60 fps, emite o graba con una cámara en la escena. **Esperado**: el preview sigue moviéndose (a 30 fps), no se queda congelado.
 6f. Con la cámara en una escena, desconéctala por USB y vuelve a conectarla. **Esperado**: la imagen vuelve sola en unos segundos; en el registro no aparecen errores repetidos.
 7. Emite o graba 15 minutos sin tocar el equipo. **Esperado**: Windows no se suspende ni apaga la pantalla mientras tanto; al parar, vuelve a hacerlo con normalidad.
@@ -127,7 +127,3 @@ En PowerShell, en la carpeta de instalación (`%LOCALAPPDATA%\Programs\Midulive`
 1. Configuración → Aplicaciones → Midulive → Desinstalar. **Esperado**: se borra sin errores y pregunta si borrar también la configuración; responde «No». En `%LOCALAPPDATA%\Midulive` ya no quedan las carpetas `Logs`, `WebView2` ni `Update`.
 2. Vuelve a instalar. **Esperado**: conserva tu configuración y tus escenas.
 3. Desinstala otra vez respondiendo «Sí». **Esperado**: desaparece `%APPDATA%\Midulive` (configuración y claves).
-
-## Qué no probar (aún no existe en Windows)
-
-Quitar el fondo de la cámara y ocultar las notificaciones en la captura (no se ofrecen en Windows). Ver «Qué no hace todavía» en [WINDOWS.md](WINDOWS.md).

@@ -280,27 +280,24 @@ pub enum EncoderKind {
 }
 
 impl EncoderKind {
-    #[cfg(target_os = "macos")]
     pub const ALL: [EncoderKind; 3] =
         [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
-    #[cfg(not(target_os = "macos"))]
-    pub const ALL: [EncoderKind; 3] = [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
 
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
+    pub fn label(self) -> &'static str {
+        match self {
+            EncoderKind::H264Hardware => "Media Foundation H.264 (hardware)",
+            EncoderKind::H264Software => "Media Foundation H.264 (software)",
+            EncoderKind::HevcHardware => "Media Foundation HEVC (hardware, Enhanced RTMP)",
+        }
+    }
+
+    #[cfg(not(windows))]
     pub fn label(self) -> &'static str {
         match self {
             EncoderKind::H264Hardware => "Apple VT H.264 (hardware)",
             EncoderKind::H264Software => "Apple VT H.264 (software)",
             EncoderKind::HevcHardware => "Apple VT HEVC (hardware, Enhanced RTMP)",
-        }
-    }
-
-    #[cfg(windows)]
-    pub fn label(self) -> &'static str {
-        match self {
-            EncoderKind::H264Hardware => "Media Foundation H.264 (GPU)",
-            EncoderKind::H264Software => "Media Foundation H.264 (software)",
-            EncoderKind::HevcHardware => "Media Foundation HEVC (GPU, Enhanced RTMP)",
         }
     }
 
@@ -572,7 +569,7 @@ impl Default for OutputSettings {
             audio_bitrate_kbps: 160,
             record_dir,
             record_quality: RecordQuality::High,
-            record_codec: if cfg!(target_os = "macos") { RecordCodec::Hevc } else { RecordCodec::H264 },
+            record_codec: RecordCodec::Hevc,
             auto_reconnect: true,
             // ≈10 minutos de reintentos (ver `output::retry_delay`).
             max_reconnect_attempts: 60,
@@ -938,40 +935,23 @@ impl BrowserSource {
         if url.is_empty() {
             return None;
         }
-        // `~/` es la carpeta personal; en Windows sale `C:\Users\...`, que sigue
-        // como cualquier otra ruta con unidad.
-        let home;
-        let url = match url.strip_prefix("~/").or_else(|| url.strip_prefix("~\\")) {
-            Some(rest) => {
-                home = dirs::home_dir()?.join(rest).to_string_lossy().to_string();
-                home.as_str()
-            }
-            None => url,
-        };
-        if url.starts_with('/') || url.starts_with('~') {
-            return Some(format!("file://{url}"));
-        }
-        // Windows: `C:\overlay\index.html` o una carpeta de red (`\\equipo\...`).
-        let bytes = url.as_bytes();
-        let drive = bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
-        if drive || url.starts_with("\\\\") {
-            let path = url.replace('\\', "/");
-            return Some(if drive { format!("file:///{path}") } else { format!("file:{path}") });
+        let drive = matches!(url.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+        if url.starts_with('/') || url.starts_with('~') || drive {
+            let path = if let Some(rest) = url.strip_prefix("~/") {
+                dirs::home_dir()?.join(rest).to_string_lossy().to_string()
+            } else {
+                url.to_string()
+            };
+            // Windows paths (`C:\Users\...`) become `/C:/Users/...`, the form a file URL expects.
+            let path = path.replace('\\', "/");
+            let slash = if path.starts_with('/') { "" } else { "/" };
+            return Some(format!("file://{slash}{path}"));
         }
         if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
             return Some(url.to_string());
         }
         Some(format!("https://{url}"))
     }
-}
-
-#[cfg(test)]
-#[test]
-fn browser_urls_accept_windows_paths() {
-    let url = |u: &str| BrowserSource { url: u.into(), ..Default::default() }.resolved_url();
-    assert_eq!(url(r"C:\overlays\alertas.html").as_deref(), Some("file:///C:/overlays/alertas.html"));
-    assert_eq!(url(r"\\nas\overlays\a.html").as_deref(), Some("file://nas/overlays/a.html"));
-    assert_eq!(url("streamlabs.com/widget").as_deref(), Some("https://streamlabs.com/widget"));
 }
 
 /// Forma de la máscara de una fuente.
@@ -2111,7 +2091,6 @@ impl Config {
         let tmp = path.with_extension("json.tmp");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
-        // En Windows, %APPDATA% ya sólo es accesible para el usuario.
         #[cfg(unix)]
         options.mode(0o600);
         let mut file = options.open(&tmp)?;
@@ -2656,6 +2635,8 @@ mod canvas_tests {
         assert_eq!(url("http://localhost:3000"), Some("http://localhost:3000".into()));
         assert_eq!(url("/Users/yo/overlay.html"), Some("file:///Users/yo/overlay.html".into()));
         assert!(url("~/overlay.html").unwrap().starts_with("file:///"));
+        assert!(!url("~/overlay.html").unwrap().contains('\\'), "las rutas de Windows llevan /");
+        assert_eq!(url(r"C:\Users\yo\overlay.html"), Some("file:///C:/Users/yo/overlay.html".into()));
     }
 
     #[test]

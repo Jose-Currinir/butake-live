@@ -37,8 +37,8 @@ DisableDirPage=auto
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-; Windows 10 1903 o posterior: lo que pide Windows.Graphics.Capture sin borde amarillo y sin cursor.
-MinVersion=10.0.18362
+; Windows 10 2004 o posterior: lo que pide Windows.Graphics.Capture sin borde amarillo y sin cursor.
+MinVersion=10.0.19041
 ; La GPL no pide aceptarla: se instala como LICENSE.txt, sin página que obligue a leerla.
 ; El idioma del instalador es el de Windows, sin preguntarlo.
 ShowLanguageDialog=auto
