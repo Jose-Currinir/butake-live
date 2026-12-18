@@ -20,14 +20,14 @@ El código nativo está en `crates/platform/windows`. El compositor usa Direct3D
 
 Para medir el coste del preview, repite la misma escena con y sin `--no-preview`. Usa `--no-record` con un destino RTMP de prueba para aislar el coste de la emisión. Registra GPU, controlador, resolución, fps, CPU y fotogramas perdidos.
 
-Para comparar dos grabaciones sintéticas con el mismo movimiento y tono de prueba ejecuta desde la raíz después de compilar en release
+Para comparar tres grabaciones sintéticas con el mismo movimiento y tono de prueba ejecuta desde la raíz después de compilar en release
 
 ```powershell
 ./scripts/benchmark-windows.ps1 -Seconds 30
 ./scripts/benchmark-windows.ps1 -Seconds 30 -FullHD -Av1
 ```
 
-La primera prueba usa H.264 a 720p30. Cada opción es independiente. `-FullHD` activa 1080p60 y `-Av1` exige un codificador AV1 por hardware. Los JSON de `dist/performance` guardan una muestra por segundo. La tabla omite el primer segundo al promediar CPU y fps. La GPU corresponde al sistema y puede ser nula. La CI comprueba que avanza la codificación, que se escribe el archivo y que la vista previa responde al ajuste. Los tiempos de una máquina virtual no predicen el rendimiento de una GPU física.
+El primer comando usa H.264 a 720p30. Cada ejecución compara la vista previa del motor, la grabación sin vista previa y la vista previa con conversión a BGRA. Esta última mide la preparación de cada imagen nueva para la interfaz, sin subir texturas a la ventana. La escena mueve una figura diez veces por segundo y mantiene la cadencia de grabación indicada. Cada opción es independiente. `-FullHD` activa 1080p60 y `-Av1` exige un codificador AV1 por hardware. Los JSON de `dist/performance` guardan una muestra por segundo. La tabla omite el primer segundo al promediar CPU y fps. La GPU corresponde al sistema y puede ser nula. La CI comprueba que avanza la codificación, que se escribe el archivo y que la vista previa responde al ajuste. Los tiempos de una máquina virtual no predicen el rendimiento de una GPU física.
 
 ## Audio por aplicación y AV1
 

@@ -800,14 +800,11 @@ impl Engine {
         }
     }
 
-    /// Lienzos que se ven en el preview (al menos uno; sin ninguno, el principal).
+    /// Lienzos visibles. Una lista vacía desactiva la vista previa desde el primer fotograma.
     pub fn set_preview_canvases(&self, canvases: &[Canvas]) {
         let mut wanted = [false; 2];
         for canvas in canvases {
             wanted[ix(*canvas)] = true;
-        }
-        if wanted == [false; 2] {
-            wanted[ix(Canvas::Main)] = true;
         }
         let mut current = self.inner.preview_canvases.lock();
         *current = wanted;
@@ -1893,7 +1890,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             live_activity = next;
         }
         let now_ns = super::sys::now_ns();
-        let preview_enabled =
+        let mut preview_target = *inner.preview_canvases.lock();
+        let preview_enabled = preview_target.contains(&true) &&
             now_ns.saturating_sub(inner.preview_seen_ns.load(Ordering::Relaxed)) < PREVIEW_STALE_NS;
         if !preview_enabled && now_ns.saturating_sub(last_poke_ns) >= PREVIEW_POKE_NS {
             // Nadie está pintando el preview. Se avisa de vez en cuando: si la ventana
@@ -1972,7 +1970,6 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             }
         }
         // El vertical sólo se puede ver si existe; si no queda ninguno, el principal.
-        let mut preview_target = *inner.preview_canvases.lock();
         preview_target[ix(Canvas::Vertical)] &= vertical.is_some() || live[1].is_some();
         if preview_target == [false; 2] {
             preview_target[ix(Canvas::Main)] = true;

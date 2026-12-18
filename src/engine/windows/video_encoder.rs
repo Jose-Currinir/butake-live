@@ -274,7 +274,6 @@ impl VideoEncoder {
                             let keyframe = keyframe || std::mem::take(&mut owe_keyframe);
                             match encoder.encode(&frame, time, duration, keyframe) {
                                 Ok(units) => {
-                                    worker_counters.encoded.fetch_add(1, Ordering::Relaxed);
                                     recovery.succeeded();
                                     out.emit(units);
                                 }
@@ -505,7 +504,14 @@ impl Output {
         for unit in units {
             let ts_ms = (unit.time.max(0) / 10_000) as u32;
             if let Some(av1) = &mut self.av1 {
-                if av1.emit(&unit.data, ts_ms, unit.keyframe, &mut self.sink).is_none() {
+                // Count emitted frames, not accepted inputs or configuration packets.
+                let send = |packet: MediaPacket| {
+                    if !packet.header {
+                        self.counters.encoded.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (self.sink)(packet);
+                };
+                if av1.emit(&unit.data, ts_ms, unit.keyframe, send).is_none() {
                     let failures = self.counters.failed.fetch_add(1, Ordering::Relaxed) + 1;
                     if failures.is_power_of_two() { log::warn!("AV1: missing sequence header or invalid OBU"); }
                 }
@@ -537,6 +543,7 @@ impl Output {
                     true
                 },
             ) {
+                self.counters.encoded.fetch_add(1, Ordering::Relaxed);
                 (self.sink)(packet);
             }
         }

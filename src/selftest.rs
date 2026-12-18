@@ -306,6 +306,34 @@ pub fn run(args: &[String]) -> i32 {
     let resync = flag(args, "--resync");
     let transition = flag(args, "--transition");
     let mut samples = Vec::new();
+    if report.is_some() {
+        // Initialize the GPU query before sampling. Its first call can take hundreds of ms.
+        let _ = engine.stats();
+    }
+    // A separate consumer mirrors the UI cache without blocking the render thread.
+    #[cfg(windows)]
+    let consumer = (report.is_some() && preview && flag(args, "--preview-bgra")).then(|| {
+        let rx = _preview_rx.clone();
+        let engine = engine.clone();
+        std::thread::spawn(move || {
+            let mut previous = None;
+            let mut converted = 0u64;
+            let mut total = Duration::ZERO;
+            while rx.recv_blocking().is_ok() {
+                let Some(frame) = engine.preview_frame(preview_canvas) else { continue };
+                if previous.as_ref() == Some(&frame) {
+                    continue;
+                }
+                let begin = std::time::Instant::now();
+                let pixels = crate::engine::compositor::to_bgra(&frame)?;
+                std::hint::black_box(pixels);
+                total += begin.elapsed();
+                converted += 1;
+                previous = Some(frame);
+            }
+            Some((converted, total))
+        })
+    });
     let start = std::time::Instant::now();
     for i in 0..secs {
         for tick in 0..10 {
@@ -369,11 +397,12 @@ pub fn run(args: &[String]) -> i32 {
         if measure {
             println!("metal t={:.6} ns={} previews={}", start.elapsed().as_secs_f64(), METAL_NS.load(Relaxed), SCALED_PREVIEWS.load(Relaxed));
         }
+        let elapsed_s = start.elapsed().as_secs_f64();
         let s = engine.stats();
         if report.is_some() {
             let encoder = s.encoders.first();
             samples.push(serde_json::json!({
-                "elapsed_s": start.elapsed().as_secs_f64(),
+                "elapsed_s": elapsed_s,
                 "render_fps": s.render_fps, "encoded": s.frames_encoded,
                 "failed": s.frames_failed, "lagged": s.frames_lagged,
                 "cpu_percent": s.cpu_percent, "memory_mb": s.mem_mb,
@@ -407,6 +436,23 @@ pub fn run(args: &[String]) -> i32 {
             println!("t={}s lienzos={:?}", i + 1, s.bitrates.iter().map(|b| b.canvas).collect::<Vec<_>>());
         }
     }
+    #[cfg(windows)]
+    let conversion = if let Some(worker) = consumer {
+        _preview_rx.close();
+        match worker.join() {
+            Ok(Some((count, total))) if count > 0 => Some(serde_json::json!({
+                "frames": count, "mean_ms": total.as_secs_f64() * 1000.0 / count as f64,
+            })),
+            _ => {
+                eprintln!("FALLO al convertir la vista previa");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let conversion: Option<serde_json::Value> = None;
     let preview_size = engine.preview_frame(preview_canvas).map(|p| (p.width(), p.height()));
     println!("preview={preview_size:?} bitrates={:?}", engine.stats().bitrates);
     let health = engine.frame_health(&config.scenes[0]);
@@ -429,7 +475,7 @@ pub fn run(args: &[String]) -> i32 {
         let data = serde_json::json!({
             "width": width, "height": height, "target_fps": fps,
             "preview": preview, "preview_size": preview_size,
-            "record_bytes": bytes, "samples": samples,
+            "record_bytes": bytes, "samples": samples, "bgra": conversion,
         });
         if let Err(e) = std::fs::write(report, serde_json::to_vec_pretty(&data).unwrap()) {
             eprintln!("FALLO informe: {e}");

@@ -40,20 +40,26 @@ impl Packetizer {
             if self.config.is_empty() || !key {
                 return None;
             }
-            send(packet(&self.config, ts_ms, true, true));
+            let mut header = packet_buffer(self.config.len());
+            header.extend_from_slice(&self.config);
+            send(packet(header, ts_ms, true, true));
             self.sent = true;
         }
-        send(packet(&unit.body, ts_ms, key, false));
+        send(packet(unit.body, ts_ms, key, false));
         Some(())
     }
 }
 
-fn packet(payload: &[u8], ts_ms: u32, keyframe: bool, header: bool) -> MediaPacket {
-    // Enhanced RTMP AV1 coded frames have no signed composition-time prefix.
-    let mut data = Vec::with_capacity(5 + payload.len());
-    data.push(0x80 | if keyframe { 0x10 } else { 0x20 } | u8::from(!header));
-    data.extend_from_slice(b"av01");
-    data.extend_from_slice(payload);
+// Reserve the Enhanced RTMP prefix before appending OBUs. The resulting
+// allocation passes straight to Bytes, even for large keyframes.
+fn packet_buffer(len: usize) -> Vec<u8> {
+    let mut data = Vec::with_capacity(5 + len);
+    data.extend_from_slice(b"\0av01");
+    data
+}
+
+fn packet(mut data: Vec<u8>, ts_ms: u32, keyframe: bool, header: bool) -> MediaPacket {
+    data[0] = 0x80 | if keyframe { 0x10 } else { 0x20 } | u8::from(!header);
     MediaPacket {
         kind: PacketKind::Video,
         data: data.into(),
@@ -73,7 +79,10 @@ struct Unit {
 }
 
 fn parse(mut bytes: &[u8]) -> Option<Unit> {
-    let mut unit = Unit::default();
+    let mut unit = Unit {
+        body: packet_buffer(bytes.len()),
+        ..Default::default()
+    };
     while !bytes.is_empty() {
         let header = bytes[0];
         if header & 0x81 != 0 {

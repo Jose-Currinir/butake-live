@@ -969,6 +969,11 @@ impl Compositor {
         pw: u32,
         ph: u32,
     ) -> Option<PixelBuffer> {
+        // The UI understands BT.709 video range. Reuse the immutable NV12
+        // frame at native size and defer any GPU readback until it is painted.
+        if (output.width(), output.height()) == ((pw.max(16) & !1) as usize, (ph.max(16) & !1) as usize) {
+            return Some(output.clone());
+        }
         let layer = self.full_layer(output.clone(), 1.0);
         self.render(&[layer], Target::Preview(pw, ph))
     }
@@ -1041,6 +1046,9 @@ pub fn countdown_size(countdown: &Countdown) -> Option<(f32, f32)> {
 pub fn to_bgra(frame: &PixelBuffer) -> Option<Vec<u8>> {
     let (w, h) = (frame.width(), frame.height());
     let lock = frame.lock_read()?;
+    if frame.is_planar() && w.is_multiple_of(2) && h.is_multiple_of(2) && w > 0 {
+        return nv12_to_bgra(frame, &lock);
+    }
     let sampler = Sampler::new(frame, &lock)?;
     let mut out = vec![255u8; w * h * 4];
     for (y, row) in out.chunks_exact_mut(w * 4).enumerate() {
@@ -1052,23 +1060,58 @@ pub fn to_bgra(frame: &PixelBuffer) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Each NV12 chroma pair colors four pixels. Compute its contribution once,
+/// with 14 fractional bits, and write opaque BGRA directly into the UI buffer.
+fn nv12_to_bgra(frame: &PixelBuffer, lock: &platform::cv::ReadLock<'_>) -> Option<Vec<u8>> {
+    let (w, h) = (frame.width(), frame.height());
+    let y = lock.plane(0)?;
+    let uv = lock.plane(1)?;
+    let video = frame.pixel_format() == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    let (bias, gain, chroma) = if video { (16, 19077, 255.0 / 224.0) } else { (0, 16384, 1.0) };
+    let [rc, gc, gr, bc] = yuv_coefficients(frame.is_bt601()).map(|c| (c * chroma * 16384.0).round() as i32);
+    let mut out = vec![0; w * h * 4];
+    let q = |x: i32| ((x + 8192) >> 14).clamp(0, 255) as u8;
+    for (row, pair) in out.chunks_exact_mut(w * 8).enumerate() {
+        let top = y.row(row * 2, w).get(..w)?;
+        let bottom = y.row(row * 2 + 1, w).get(..w)?;
+        let (a, b) = pair.split_at_mut(w * 4);
+        for (i, &[u, v]) in uv.row(row, w).get(..w)?.as_chunks::<2>().0.iter().enumerate() {
+            let (cb, cr) = (u as i32 - 128, v as i32 - 128);
+            let (blue, green, red) = (bc * cb, -gc * cb - gr * cr, rc * cr);
+            let pixel = |luma: u8| {
+                let l = (luma as i32 - bias) * gain;
+                [q(l + blue), q(l + green), q(l + red), 255]
+            };
+            for (src, dst) in [(top, &mut *a), (bottom, &mut *b)] {
+                dst[i * 8..i * 8 + 4].copy_from_slice(&pixel(src[i * 2]));
+                dst[i * 8 + 4..i * 8 + 8].copy_from_slice(&pixel(src[i * 2 + 1]));
+            }
+        }
+    }
+    Some(out)
+}
+
+fn yuv_coefficients(bt601: bool) -> [f32; 4] {
+    if bt601 {
+        [1.402, 0.344_136, 0.714_136, 1.772]
+    } else {
+        [1.5748, 0.187_324, 0.468_124, 1.8556]
+    }
+}
+
 /// Reads RGB pixels from a locked frame of any supported format.
 struct Sampler<'a> {
     format: u32,
     planes: [Option<platform::cv::Plane<'a>>; 2],
     /// YCbCr -> RGB: (r_cr, g_cb, g_cr, b_cb).
-    coeffs: (f32, f32, f32, f32),
+    coeffs: [f32; 4],
     video_range: bool,
 }
 
 impl<'a> Sampler<'a> {
     fn new(frame: &PixelBuffer, lock: &'a platform::cv::ReadLock<'_>) -> Option<Self> {
         let format = frame.pixel_format();
-        let coeffs = if frame.is_bt601() {
-            (1.402, 0.344_136, 0.714_136, 1.772)
-        } else {
-            (1.5748, 0.187_324, 0.468_124, 1.8556)
-        };
+        let coeffs = yuv_coefficients(frame.is_bt601());
         Some(Self {
             format,
             planes: [Some(lock.plane(0)?), lock.plane(1)],
@@ -1111,7 +1154,7 @@ impl<'a> Sampler<'a> {
                 } else {
                     (luma / 255.0, (cb - 128.0) / 255.0, (cr - 128.0) / 255.0)
                 };
-                let (r_cr, g_cb, g_cr, b_cb) = self.coeffs;
+                let [r_cr, g_cb, g_cr, b_cb] = self.coeffs;
                 let q = |v: f32| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 [
                     q(luma + r_cr * cr),
@@ -2083,6 +2126,26 @@ mod tests {
             // The silhouette's shadow sits in the frame's rectangle, lower.
             assert_eq!((shadow.x, shadow.w, shadow.h), (frame.x, frame.w, frame.h));
             assert!(shadow.y > frame.y);
+        }
+    }
+
+    #[test]
+    fn native_preview_shares_program_and_keeps_colors() {
+        let mut comp = compositor(98, 54);
+        let frame = nv12_gradient(98, 54);
+        let preview = comp.render_preview_from_output(&frame, 98, 54).unwrap();
+        assert_eq!(frame, preview);
+        let scaled = comp.render_preview_from_output(&frame, 48, 26).unwrap();
+        assert_eq!((scaled.width(), scaled.height()), (48, 26));
+        for image in [preview, scaled] {
+            let lock = image.lock_read().unwrap();
+            let reference = Sampler::new(&image, &lock).unwrap();
+            let pixels = to_bgra(&image).unwrap();
+            for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+                let [r, g, b] = reference.rgb(i % image.width(), i / image.width());
+                assert_eq!(pixel[3], 255);
+                assert!(pixel.iter().zip([b, g, r]).all(|(a, b)| a.abs_diff(b) <= 1));
+            }
         }
     }
 
