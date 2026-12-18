@@ -72,8 +72,8 @@ struct ClockState {
     /// GOP (tick / ticks per GOP) of the last scheduled keyframe.
     last_gop: u64,
     last_key_tick: u64,
-    /// Last decided tick and whether it carried a keyframe.
-    decided: Option<(u64, bool)>,
+    /// Tracks may reach the same tick out of order after a delayed readback.
+    decided: std::collections::VecDeque<(u64, bool)>,
 }
 
 impl KeyframeClock {
@@ -83,7 +83,7 @@ impl KeyframeClock {
             recovery: false,
             last_gop: NO_GOP,
             last_key_tick: NO_GOP,
-            decided: None,
+            decided: std::collections::VecDeque::with_capacity(32),
         })))
     }
 
@@ -103,10 +103,11 @@ impl KeyframeClock {
     /// asked for right away, or when a recovery would wait too long for the next GOP.
     fn decide(&self, tick: FrameTick, keyframe_sec: u32) -> bool {
         let mut state = self.state();
-        if let Some((index, keyframe)) = state.decided
-            && index == tick.index
-        {
+        if let Some(&(_, keyframe)) = state.decided.iter().find(|(index, _)| *index == tick.index) {
             return keyframe;
+        }
+        if state.decided.back().is_some_and(|&(last, _)| tick.index < last) {
+            return false;
         }
         if !tick.index.is_multiple_of(tick.align.max(1)) {
             return false;
@@ -127,7 +128,10 @@ impl KeyframeClock {
             state.recovery = false;
             state.last_key_tick = tick.index;
         }
-        state.decided = Some((tick.index, keyframe));
+        if state.decided.len() == 32 {
+            state.decided.pop_front();
+        }
+        state.decided.push_back((tick.index, keyframe));
         keyframe
     }
 }
@@ -873,6 +877,18 @@ mod tests {
         // A recovery waits for the next GOP when it is close.
         clock.request(KeyframeNeed::Recovery);
         assert!(!clock.decide(tick(61), 2));
+    }
+
+    #[test]
+    fn delayed_track_keeps_the_original_keyframe_decision() {
+        let clock = KeyframeClock::new();
+        let at = |index| FrameTick { index, fps: 30, align: 1 };
+        assert!(clock.decide(at(0), 1));
+        assert!(!clock.decide(at(29), 1));
+        assert!(clock.decide(at(30), 1));
+        assert!(!clock.decide(at(29), 1));
+        assert!(!clock.decide(at(31), 1));
+        assert!(clock.decide(at(30), 1));
     }
 
     #[test]

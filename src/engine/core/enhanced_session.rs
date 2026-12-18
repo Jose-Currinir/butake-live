@@ -618,7 +618,17 @@ pub(super) mod tests {
     /// calidades por una conexión multipista a un servidor RTMP local.
     #[test]
     fn multitrack_end_to_end() {
-        let config = stream_config();
+        // WARP and three simultaneous software encoders share the runner's CPUs.
+        // Keep the same timing, three tracks and frame divisors at a lower resolution.
+        #[cfg(windows)]
+        let software = platform::d3d::adapters().is_empty() || !platform::mf::has_hevc_encoder();
+        #[cfg(not(windows))]
+        let software = false;
+        let mut config = stream_config();
+        if software {
+            config.video.width = 640;
+            config.video.height = 360;
+        }
         let (engine, _preview) = Engine::new(&config);
         let (port, rx, cut) = fake_publications(None, 1);
         let mut dest = Destination::new(Platform::Twitch);
@@ -634,19 +644,19 @@ pub(super) mod tests {
             keyint_sec: 1,
             divisor: 1,
         };
-        // Simulate a plan the PC can encode. Keep all three tracks, including
-        // the vertical one, on Windows runners without an HEVC transform.
-        let vertical = EncoderKind::HevcHardware;
-        #[cfg(windows)]
-        let vertical = if platform::mf::has_hevc_encoder() { vertical } else { EncoderKind::H264Hardware };
+        let (main, small, portrait, avc, vertical) = if software {
+            ((640, 360), (320, 180), (360, 640), EncoderKind::H264Software, EncoderKind::H264Software)
+        } else {
+            ((1920, 1080), (640, 360), (1080, 1920), EncoderKind::H264Hardware, EncoderKind::HevcHardware)
+        };
         let plan = Plan {
             server: format!("rtmp://127.0.0.1:{port}/app"),
             key: "live_test?clientConfigId=abc".into(),
             tracks: vec![
-                track(1920, 1080, EncoderKind::H264Hardware, 6000),
+                track(main.0, main.1, avc, 6000),
                 // A la mitad de fps: sus keyframes deben coincidir con los de las demás.
-                TrackPlan { divisor: 2, ..track(640, 360, EncoderKind::H264Hardware, 800) },
-                track(1080, 1920, vertical, 3000),
+                TrackPlan { divisor: 2, ..track(small.0, small.1, avc, 800) },
+                track(portrait.0, portrait.1, vertical, 3000),
             ],
             warning: None,
         };
@@ -768,8 +778,8 @@ pub(super) mod tests {
         assert_eq!(twitch.len(), 1);
         assert_eq!(twitch[0].state, Some(DestState::Live));
         let details: Vec<_> = stats.encoders.iter().filter_map(|e| e.detail.clone()).collect();
-        assert_eq!(details, ["Twitch 1920×1080", "Twitch 640×360", "Twitch 1080×1920"]);
-        assert!(stats.encoders.iter().all(|e| e.hardware == Some(true)));
+        assert_eq!(details, [main, small, portrait].map(|(w, h)| format!("Twitch {w}×{h}")));
+        assert!(stats.encoders.iter().all(|e| e.hardware == Some(!software)));
 
         engine.stop_stream();
         assert!(engine.inner.session.lock().is_none(), "sin emisión no queda sesión");
