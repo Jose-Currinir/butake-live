@@ -114,6 +114,20 @@ fn enumerate(
     Ok(found)
 }
 
+/// Whether Windows advertises an encoder for HEVC from NV12. A machine
+/// without the HEVC extension can still have a hardware encoder.
+pub fn has_hevc_encoder() -> bool {
+    if startup().is_err() {
+        return false;
+    }
+    let input = type_info(MFMediaType_Video, MFVideoFormat_NV12);
+    let output = type_info(MFMediaType_Video, MFVideoFormat_HEVC);
+    [true, false].into_iter().any(|hardware| {
+        enumerate(MFT_CATEGORY_VIDEO_ENCODER, enum_flags(hardware), &input, &output, None)
+            .is_ok_and(|encoders| !encoders.is_empty())
+    })
+}
+
 /// First transform that converts `input` into `output`: a hardware one
 /// (unlocked for asynchronous use) when `hardware`, else a synchronous one.
 /// A hardware one on `adapter` is tried first, so on a PC with two GPUs the

@@ -38,7 +38,7 @@ jobs:
       - name: Pruebas
         run: |
           $env:PATH = "C:\Program Files\NASM;$env:PATH"
-          cargo test -p midulive -p midulive-platform-windows --locked -- --test-threads=4
+          cargo test --no-fail-fast -p midulive -p midulive-platform-windows --locked -- --test-threads=4
 
       - name: Release
         run: |

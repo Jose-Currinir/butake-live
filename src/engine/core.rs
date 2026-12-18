@@ -153,6 +153,13 @@ impl Pipeline {
     /// los metadatos del flujo. Abrirlo y precalentarlo tarda: se hace fuera de
     /// `session.lock()` para no bloquear las estadísticas de la interfaz.
     fn open(cfg: &VideoEncoderConfig, audio_kbps: u32, governed: bool) -> Result<Self> {
+        // Resolve before writing the stream metadata or the MP4 sample entry.
+        #[cfg(windows)]
+        if cfg.kind.is_hevc() && !platform::mf::has_hevc_encoder() {
+            log::warn!("No HEVC encoder available, using H.264");
+            let fallback = VideoEncoderConfig { kind: EncoderKind::H264Hardware, ..cfg.clone() };
+            return Self::open(&fallback, audio_kbps, governed);
+        }
         let info = SessionInfo {
             width: cfg.width,
             height: cfg.height,
@@ -2286,6 +2293,12 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
         cfg.output.record_dir = files.path().to_str().unwrap().to_owned();
         cfg.output.record_quality = RecordQuality::High;
         cfg.output.record_codec = codec;
+        #[cfg(windows)]
+        let expected_kind = if expected_kind.is_hevc() && !platform::mf::has_hevc_encoder() {
+            EncoderKind::H264Hardware
+        } else {
+            expected_kind
+        };
 
         let (engine, _preview) = Engine::new(&cfg);
         let path = engine.start_record(&cfg).unwrap();
@@ -2295,7 +2308,7 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
             assert!(session.pipelines[0].is_none(), "no crea pipeline de emisión sólo por grabar");
             let rec = session.recording.as_ref().expect("codificador dedicado de grabación");
             assert_eq!(rec.kind, expected_kind);
-            assert_eq!(rec.info.hevc, codec == RecordCodec::Hevc);
+            assert_eq!(rec.info.hevc, expected_kind.is_hevc());
             assert_eq!(rec.info.video_kbps, RecordQuality::High.bitrate_kbps(1280, 720, 30).unwrap());
             assert!(rec.info.video_kbps > cfg.output.video_bitrate_kbps);
             assert!(rec.governor.is_none(), "el bitrate dinámico de red no debe degradar la grabación");
