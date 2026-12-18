@@ -19,9 +19,9 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, net::TcpListener, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
-const WIDTH: usize = 960;
-const HEIGHT: usize = 540;
-const PIXELS: usize = WIDTH * HEIGHT * 4;
+// Binary tags select a fixed-size pool. Never allocate based on untrusted JPEG dimensions.
+const PROFILES: [(usize, usize); 3] = [(960, 540), (1280, 720), (1920, 1080)];
+const MAX_JPEG: usize = 4 * 1024 * 1024;
 const LIMIT: usize = 4;
 type Mail = mpsc::Sender<Value>;
 
@@ -80,6 +80,7 @@ impl Studio {
                         ("cache-control","no-store"),("referrer-policy","no-referrer"),
                         ("content-security-policy","default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'"),
                     ],Html(include_str!("index.html")))))
+                    .route("/stage.js",get(async || ([("content-type","text/javascript")],include_str!("stage.js"))))
                     .route("/studio.js",get(async || ([("content-type","text/javascript")],include_str!("studio.js"))))
                     .route("/mix.js",get(async || ([("content-type","text/javascript")],include_str!("mix.js"))))
                     .route("/director",get(director))
@@ -206,8 +207,8 @@ async fn director(
     if headers.get("origin").and_then(|o| o.to_str().ok()) != Some(room.origin.as_str()) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.max_frame_size(PIXELS + 1)
-        .max_message_size(PIXELS + 1)
+    ws.max_frame_size(MAX_JPEG + 1)
+        .max_message_size(MAX_JPEG + 1)
         .on_upgrade(move |socket| director_socket(room, socket))
 }
 
@@ -237,13 +238,15 @@ async fn director_socket(room: Arc<Room>, mut socket: WebSocket) {
     use objc2_core_video::kCVPixelFormatType_32BGRA;
     #[cfg(windows)]
     use platform::cv::formats::kCVPixelFormatType_32BGRA;
-    let pool = BufferPool::new(
-        WIDTH as u32,
-        HEIGHT as u32,
-        kCVPixelFormatType_32BGRA,
-        ColorMatrix::Bt709,
-    )
-    .map(Arc::new);
+    let pools = PROFILES.map(|(width, height)| {
+        BufferPool::new(
+            width as u32,
+            height as u32,
+            kCVPixelFormatType_32BGRA,
+            ColorMatrix::Bt709,
+        )
+        .map(Arc::new)
+    });
     let mut jobs = tokio::task::JoinSet::new();
     let mut cleared = false;
     loop {
@@ -264,10 +267,11 @@ async fn director_socket(room: Arc<Room>, mut socket: WebSocket) {
                 Some(Ok(Message::Binary(body))) => match body.split_first() {
                     // Acknowledge only after decoding. Never queue stale frames or
                     // block PCM and signaling on the single-threaded runtime.
-                    Some((3,_)) if jobs.is_empty() => {
+                    Some((&tag @ 3..=5,_)) if jobs.is_empty() => {
                         cleared = false;
-                        let pool = pool.clone();
-                        jobs.spawn_blocking(move || decode(pool.as_deref()?, &body[1..]));
+                        let index = usize::from(tag-3);
+                        let pool = pools[index].clone();
+                        jobs.spawn_blocking(move || decode(pool.as_deref()?, PROFILES[index], &body[1..]));
                     }
                     Some((2,pcm)) if pcm.len()==1920 => {
                         let samples = pcm.as_chunks::<2>().0.iter().map(|&s|i16::from_le_bytes(s)).collect::<Vec<_>>();
@@ -310,18 +314,19 @@ async fn director_socket(room: Arc<Room>, mut socket: WebSocket) {
     room.active.lock().take();
 }
 
-fn decode(pool: &BufferPool, jpeg: &[u8]) -> Option<PixelBuffer> {
+fn decode(pool: &BufferPool, (width, height): (usize, usize), jpeg: &[u8]) -> Option<PixelBuffer> {
     use zune_jpeg::{
         JpegDecoder,
         zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
     };
+    let pixels = width * height * 4;
     let options = DecoderOptions::default()
-        .set_max_width(WIDTH)
-        .set_max_height(HEIGHT)
+        .set_max_width(width)
+        .set_max_height(height)
         .jpeg_set_out_colorspace(ColorSpace::BGRA);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
     decoder.decode_headers().ok()?;
-    if decoder.dimensions() != Some((WIDTH, HEIGHT)) || decoder.output_buffer_size() != Some(PIXELS)
+    if decoder.dimensions() != Some((width, height)) || decoder.output_buffer_size() != Some(pixels)
     {
         return None;
     }
@@ -329,15 +334,15 @@ fn decode(pool: &BufferPool, jpeg: &[u8]) -> Option<PixelBuffer> {
     {
         let mut lock = frame.lock()?;
         let plane = lock.plane_mut(0)?;
-        if plane.stride == WIDTH * 4 {
-            decoder.decode_into(plane.data.get_mut(..PIXELS)?).ok()?;
+        if plane.stride == width * 4 {
+            decoder.decode_into(plane.data.get_mut(..pixels)?).ok()?;
         } else {
             let data = decoder.decode().ok()?;
             for (src, row) in data
-                .chunks_exact(WIDTH * 4)
+                .chunks_exact(width * 4)
                 .zip(plane.data.chunks_mut(plane.stride))
             {
-                row.get_mut(..WIDTH * 4)?.copy_from_slice(src);
+                row.get_mut(..width * 4)?.copy_from_slice(src);
             }
         }
     }

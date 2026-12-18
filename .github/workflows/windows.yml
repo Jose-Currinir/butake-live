@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      guest_stress:
+        description: 'Grabar cuatro invitados y un vídeo a 1080p60 durante 30 minutos'
+        type: boolean
+        default: false
       baseline:
         description: 'Comparar dos paquetes de esta rama. ID de artefacto y SHA256 separados por dos puntos'
         type: string
@@ -175,3 +179,22 @@ jobs:
             dist/*-setup.exe.sha256
             dist/*.zip
             dist/*.zip.sha256
+
+      - name: Estudio con cuatro invitados y vídeo durante 30 minutos
+        if: inputs.guest_stress
+        timeout-minutes: 45
+        run: |
+          npm install --prefix target/studio-test --ignore-scripts --no-audit --no-fund playwright-core@1.66.1
+          if ($LASTEXITCODE) { throw 'No se pudo instalar Playwright' }
+          node --test scripts/test-guest-quality.cjs
+          if ($LASTEXITCODE) { throw 'Falló el control de calidad' }
+          $env:NODE_PATH = "$PWD/target/studio-test/node_modules"
+          $env:STUDIO_APP = "$PWD/target/release/midulive.exe"
+          $env:STUDIO_STRESS_SECONDS = "1800"
+          node scripts/test-guest-studio.cjs
+
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.guest_stress
+        with:
+          name: windows-guest-stress
+          path: target/guest-stress/

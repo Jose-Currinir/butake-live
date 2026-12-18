@@ -1,3 +1,4 @@
+const stress = require('./stress-guests.cjs');
 const { chromium } = require('playwright-core');
 const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');
@@ -9,6 +10,7 @@ const fs = require('node:fs');
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 (async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'guest-studio-'));
+  const extraArgs = stress.prepare(tmp);
   const browser = await chromium.launch({
     channel: 'chrome',
     headless: true,
@@ -17,14 +19,24 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       '--disable-renderer-backgrounding',
       '--disable-backgrounding-occluded-windows',
     ],
-    args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'],
+    args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream=fps=30'],
   });
   const app = spawn(
     process.env.STUDIO_APP ||
       (process.platform === 'win32' ? 'target/debug/midulive.exe' : 'target/debug/midulive'),
-    ['--selftest', '--guests', '--secs', '28', '--benchmark-report', path.join(tmp, 'record.json')],
+    [
+      '--selftest',
+      '--guests',
+      ...extraArgs,
+      '--secs',
+      String(stress.duration ? stress.duration + 20 : 28),
+      '--benchmark-report',
+      path.join(tmp, 'record.json'),
+    ],
   );
-  const exited = once(app, 'exit');
+  // Wait for stdout to drain as well. The MP4 path is the final line.
+  const exited = once(app, 'close');
+  app.stderr.resume();
   let link, file;
   const stdout = createInterface({ input: app.stdout });
   stdout.on('line', (line) => {
@@ -129,7 +141,7 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     }
     const a = await join('Alicia');
     const b = await join('Dani');
-    const extra = process.env.STUDIO_FOUR ? [await join('Ana'), await join('Joel')] : [];
+    const extra = stress.duration || process.env.STUDIO_FOUR ? [await join('Ana'), await join('Joel')] : [];
     // Exercise a real offer/answer with fresh ICE credentials, without
     // disrupting the test machine's network or touching real devices.
     await b.evaluate(() => {
@@ -156,6 +168,20 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     await pause(1400);
     for (const take of await host.locator('.person .primary').all()) await take.click();
     await a.waitForFunction(() => document.querySelector('#status').textContent === 'En escena');
+    if (stress.duration) {
+      await stress.run({
+        host,
+        exited,
+        record: path.join(tmp, 'record.json'),
+        errors,
+        recording: () => file,
+      });
+      if (
+        path.dirname(fs.realpathSync(file)) === fs.realpathSync(path.join(os.tmpdir(), 'midulive-selftest'))
+      )
+        fs.unlinkSync(file);
+      return;
+    }
     await pause(1300);
     await a.click('#share');
     await host.waitForFunction(() => document.querySelectorAll('.person video')[1].videoWidth === 640);
@@ -182,6 +208,29 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     }
     await host.locator('.person').first().getByText('Silenciar').click();
     await a.waitForFunction(() => document.querySelector('#hint').textContent.includes('silenciado'));
+    // Change quality while muted and force a real context loss when available.
+    const setQuality = async (mode, height) => {
+      await host.selectOption('#quality', mode);
+      const baseline = await host.evaluate(() => window.transfer.frames);
+      await host.waitForFunction(
+        ({ height, baseline }) =>
+          stage.height === height && window.transfer.frames > baseline + 2 && delivered > 0,
+        { height, baseline },
+      );
+    };
+    await setQuality('eco', 540);
+    await a.waitForFunction(() => guestPeer.profile === 0);
+    const lost = await host.evaluate(() => {
+      if (document.querySelector('#renderer').textContent !== 'WebGL 2') return false;
+      const ext = stage.getContext('webgl2').getExtension('WEBGL_lose_context');
+      ext?.loseContext();
+      return !!ext;
+    });
+    if (lost) await host.waitForFunction(() => document.querySelector('#renderer').textContent === 'Canvas');
+    await setQuality('full', 1080);
+    await a.waitForFunction(() => guestPeer.profile === 2);
+    await setQuality('auto', 1080);
+    console.log('eco, full, auto and fallback OK', await host.textContent('#renderer'));
     await pause(1400);
     await host.locator('.person').first().getByText('Reactivar sonido').click();
     await a.click('#share');

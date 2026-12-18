@@ -97,6 +97,7 @@
       min-width: 0;
     }
     button,
+    select,
     input {
       font: inherit;
       font-weight: 550;
@@ -233,6 +234,11 @@
       height: auto;
       border-radius: 10px;
       box-shadow: 0 2px 16px #0008;
+    }
+    #quality {
+      font-size: 14px;
+      max-width: 100%;
+      cursor: pointer;
     }
     #rate {
       font-variant-numeric: tabular-nums;
@@ -379,16 +385,22 @@
     <section class="stack">
       <div class="row">
         <h2 class="grow">Salida a la escena</h2>
-        <small id="rate">540p</small><span id="live" class="pill">Sin invitados</span>
+        <small id="renderer"></small><small id="rate">1080p</small
+        ><span id="live" class="pill">Sin invitados</span>
       </div>
       <div class="stage">
-        <canvas id="stage" width="960" height="540"></canvas>
+        <canvas id="stage" width="1920" height="1080"></canvas>
         <div class="center" id="empty">
           <h2>Tu escena está lista</h2>
           <p>Añade a alguien desde la sala de espera.</p>
         </div>
       </div>
       <div class="row">
+        <select id="quality" aria-label="Calidad de invitados">
+          <option value="auto">Automática</option>
+          <option value="full">1080p · 30 fps</option>
+          <option value="eco">Rendimiento · 540p15</option>
+        </select>
         <button id="listen">Escuchar invitados</button><button id="talk">Hablar con invitados</button>
       </div>
       <small
@@ -454,5 +466,6 @@
       ><small id="hint" role="status">La cámara y el micrófono empiezan apagados.</small>
     </aside>
   </main>
+  <script src="/stage.js" defer></script>
   <script src="/studio.js" defer></script>
 </html>

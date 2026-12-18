@@ -134,7 +134,48 @@ function remoteAudio(p, track) {
   p.player.play().catch(() => notice('Activa el audio haciendo clic en el panel.'));
   return audio.createMediaStreamSource(stream);
 }
+const quality = new QualityController();
+let stage,
+  drawStage,
+  cost = 0,
+  stalls = 0,
+  lastTick = 0,
+  frameStart = 0,
+  pendingRevision = -1;
+function useCanvas() {
+  const fresh = stage.cloneNode(false);
+  stage.replaceWith(fresh);
+  stage = fresh;
+  drawStage = softwareStage(stage);
+  $('renderer').textContent = 'Canvas';
+  revision++;
+  dirty = true;
+}
+function resizeStage() {
+  const { width, height } = quality.profile;
+  stage.width = width;
+  stage.height = height;
+  $('rate').textContent = height + 'p';
+  delivered = cost = stalls = lastTick = nextFrame = 0;
+  measuredAt = performance.now();
+  revision++;
+  dirty = true;
+  for (const p of people.values()) p.signal({ profile: quality.index });
+}
 function createHost() {
+  stage = $('stage');
+  try {
+    drawStage = gpuStage(stage);
+  } catch {}
+  if (drawStage) {
+    $('renderer').textContent = 'WebGL 2';
+    stage.addEventListener('webglcontextlost', useCanvas, { once: true });
+  } else useCanvas();
+  $('quality').onchange = () => {
+    quality.reset($('quality').value);
+    resizeStage();
+    render();
+  };
   $('host').hidden = false;
   $('exit').textContent = 'Cerrar sala';
   audio = new AudioContext({ sampleRate: 48000 });
@@ -153,6 +194,9 @@ function createHost() {
         if (!sending || ws.readyState !== WebSocket.OPEN) return;
         if (ws.bufferedAmount < 256000) ws.send(data);
         // Follow the audio clock even if the browser throttles page timers.
+        const tick = performance.now();
+        if (lastTick && tick - lastTick > 55) stalls++;
+        lastTick = tick;
         render();
       };
       return true;
@@ -212,7 +256,11 @@ function createHost() {
       if (!msg.ok) {
         dirty = true;
         notice('No se pudo procesar el vídeo. Reintentando…');
-      } else if (sending) delivered++;
+      } else if (sending && pendingRevision === revision) {
+        delivered++;
+        cost += performance.now() - frameStart;
+        render();
+      }
       return;
     }
     if (msg.type === 'invite') {
@@ -285,7 +333,10 @@ function addPerson({ id, name }, ready) {
   p.routed = false;
   for (const video of [p.view, p.slides]) {
     const changed = () => {
-      if (p.live && !video.hidden) dirty = true;
+      if (p.live && !video.hidden) {
+        dirty = true;
+        render();
+      }
       video.callback = video.requestVideoFrameCallback?.(changed);
     };
     changed();
@@ -433,51 +484,35 @@ function refresh() {
     if (p.sentLive !== !!p.live || p.sentMute !== !!p.muted) {
       p.sentLive = !!p.live;
       p.sentMute = !!p.muted;
-      p.signal({ live: p.sentLive, muted: p.sentMute });
+      p.signal({ live: p.sentLive, muted: p.sentMute, profile: quality.index });
     }
   }
   if (!sending && live.length) {
-    delivered = 0;
+    delivered = cost = stalls = lastTick = 0;
     measuredAt = performance.now();
     timer = setInterval(render, 250);
   }
   if (sending && !live.length) {
     clearInterval(timer);
-    $('rate').textContent = '540p';
+    $('rate').textContent = quality.profile.height + 'p';
     send({ type: 'clear' });
-    ctx.clearRect(0, 0, 960, 540);
+    stage.width = stage.width;
   }
   sending = !!live.length;
   render();
-}
-const ctx = $('stage').getContext('2d');
-const jpegTag = Uint8Array.of(3);
-function tile(video, name, x, y, w, h) {
-  ctx.fillStyle = '#182331';
-  ctx.fillRect(x, y, w, h);
-  if (video && video.readyState >= 2 && video.videoWidth) {
-    const scale = Math.min(w / video.videoWidth, h / video.videoHeight);
-    const vw = video.videoWidth * scale,
-      vh = video.videoHeight * scale;
-    ctx.drawImage(video, x + (w - vw) / 2, y + (h - vh) / 2, vw, vh);
-  }
-  ctx.font = '600 18px system-ui';
-  const label = Math.min(ctx.measureText(name).width, w - 46);
-  ctx.fillStyle = '#0c0d12dd';
-  ctx.fillRect(x + 10, y + h - 43, label + 24, 33);
-  ctx.fillStyle = 'white';
-  ctx.fillText(name, x + 22, y + h - 20, label);
 }
 function render() {
   if (!sending || ws.readyState !== WebSocket.OPEN) return;
   const now = performance.now();
   if (now - measuredAt >= 1000) {
+    const label = quality.profile.height + 'p · ';
     $('rate').textContent = delivered
-      ? '540p · ' + Math.round((delivered * 1000) / (now - measuredAt)) + ' fps'
+      ? label + Math.round((delivered * 1000) / (now - measuredAt)) + ' fps'
       : busy
         ? 'Vídeo en pausa'
-        : '540p · Estático';
-    delivered = 0;
+        : label + 'Estático';
+    if (quality.sample(delivered, cost, stalls)) resizeStage();
+    delivered = cost = stalls = 0;
     measuredAt = now;
   }
   if (busy || now < nextFrame || ws.bufferedAmount > 128000) return;
@@ -491,28 +526,24 @@ function render() {
         now - lastFrame < 500))
   )
     return;
-  nextFrame = Math.max(now - 12, nextFrame) + 1000 / 24;
+  const interval = 1000 / quality.profile.fps;
+  nextFrame = Math.max(now - interval * 0.5, nextFrame) + interval;
   lastFrame = now;
   dirty = false;
-  const slides = live.filter((p) => p.screen);
-  ctx.fillStyle = '#0c0d12';
-  ctx.fillRect(0, 0, 960, 540);
-  if (slides.length) {
-    const height = 540 / slides.length;
-    slides.forEach((p, i) => tile(p.slides, p.name + ' · Pantalla', 0, i * height, 728, height - 2));
-    live.forEach((p, i) =>
-      tile(p.camera && p.view, p.name, 732, (i * 540) / live.length, 228, 540 / live.length - 2),
-    );
-  } else {
-    const w = live.length > 1 ? 480 : 960;
-    const h = live.length > 2 ? 270 : 540;
-    live.forEach((p, i) =>
-      tile(p.camera && p.view, p.name, (i % 2) * w, Math.floor(i / 2) * h, w - 2, h - 2),
-    );
+  const tiles = stageTiles(live);
+  frameStart = now;
+  pendingRevision = revision;
+  const jpegTag = Uint8Array.of(3 + quality.index);
+  try {
+    drawStage(tiles, revision);
+  } catch {
+    if ($('renderer').textContent === 'WebGL 2') useCanvas();
+    dirty = true;
+    return;
   }
   const current = revision;
   busy = true;
-  ctx.canvas.toBlob(
+  stage.toBlob(
     async (blob) => {
       // Resolve the blob before enqueueing it. A pending blob read on the
       // WebSocket would hold subsequent PCM and control messages behind it.
@@ -525,7 +556,7 @@ function render() {
       ws.send(packet);
     },
     'image/jpeg',
-    0.92,
+    quality.profile.quality,
   );
 }
 
@@ -552,13 +583,13 @@ async function toggle(kind) {
     const request =
       kind === 'share'
         ? navigator.mediaDevices.getDisplayMedia({
-            video: { frameRate: { ideal: 24, max: 24 }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+            video: { frameRate: { ideal: 30, max: 30 }, width: { ideal: 1920 }, height: { ideal: 1080 } },
             audio: true,
           })
         : navigator.mediaDevices.getUserMedia(
             kind === 'cam'
               ? {
-                  video: { width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 24, max: 24 } },
+                  video: { width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 30, max: 30 } },
                 }
               : { audio: { echoCancellation: true, noiseSuppression: true } },
           );
@@ -597,6 +628,26 @@ async function toggle(kind) {
     }
   }
   announceMedia();
+  if (kind !== 'mic') limitSenders(guestPeer);
+}
+// Reduce upstream video work as well as the local canvas. Screen capture
+// keeps its resolution for text legibility and follows the selected cadence.
+async function limitSenders(p) {
+  if (!p || p.pc.connectionState !== 'connected' || !profiles[p.profile]) return;
+  for (const kind of ['cam', 'share']) {
+    const sender = p[kind]?.sender;
+    if (!sender?.track) continue;
+    const params = sender.getParameters();
+    if (!params.encodings?.length) continue;
+    const encoding = params.encodings[0];
+    encoding.maxFramerate = profiles[p.profile].fps;
+    if (kind === 'cam') encoding.scaleResolutionDownBy = [2, 1.5, 1][p.profile];
+    try {
+      await sender.setParameters(params);
+    } catch {
+      /* Some browsers only support capture constraints. */
+    }
+  }
 }
 function createGuest() {
   $('guest').hidden = false;
@@ -673,6 +724,7 @@ function createGuest() {
         clearTimeout(p.retry);
         p.retry = null;
         showAdmission();
+        limitSenders(p);
       } else if ((state === 'failed' || state === 'disconnected') && !p.retry) {
         status('Reconectando…');
         $('guestTitle').textContent = 'Conexión interrumpida';
@@ -681,6 +733,10 @@ function createGuest() {
       }
     };
     connect('/join', { key, name }, (msg) => {
+      if (Number.isInteger(msg.profile) && profiles[msg.profile] && p.profile !== msg.profile) {
+        p.profile = msg.profile;
+        limitSenders(p);
+      }
       if (typeof msg.live === 'boolean') {
         admission = msg;
         if (p.pc.connectionState === 'connected') showAdmission();
