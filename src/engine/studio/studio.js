@@ -6,7 +6,7 @@ const key = params.get(director ? 'host' : 'guest');
 history.replaceState(null, '', '/');
 const people = new Map();
 const devices = {};
-let ws, audio, micBus, program, monitor, worklet, guestPeer, presenter;
+let ws, relay, audio, micBus, program, monitor, worklet, guestPeer, presenter;
 let invite,
   base = location.origin,
   remote = location.protocol === 'https:';
@@ -39,7 +39,8 @@ function action(fn) {
   };
 }
 function send(data) {
-  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
+  if (relay) relay.postMessage(JSON.stringify(data));
+  else if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
 }
 function finish(reason) {
   if (finished) return;
@@ -49,10 +50,13 @@ function finish(reason) {
   for (const p of people.values()) release(p);
   people.clear();
   if (guestPeer) release(guestPeer);
-  if (worklet) worklet.port.close();
+
   $('self').srcObject = $('pip').srcObject = null;
   $('link').value = '';
-  if (director) send({ type: 'end' });
+  if (relay) {
+    send({ type: 'end' });
+    relay.postMessage(null);
+  }
   ws?.close();
   for (const item of Object.values(devices)) item?.stream.getTracks().forEach((t) => t.stop());
   presenter?.getTracks().forEach((t) => t.stop());
@@ -64,17 +68,33 @@ function finish(reason) {
 }
 $('exit').onclick = () => finish('Has salido del estudio.');
 window.addEventListener('pagehide', () => finish('Sesión finalizada.'));
-function connect(path, auth, handle) {
-  ws = new WebSocket(location.origin.replace(/^http/, 'ws') + path);
+function connectDirector(handle) {
+  relay = new Worker('/relay.js');
+  relay.onerror = () => finish('No se pudo iniciar el envío de audio y vídeo. Abre otra vez la fuente.');
+  relay.onmessage = ({ data }) => {
+    if (finished) return;
+    if (data.type === 'open') send({ key });
+    else if (data.type === 'closed')
+      finish('Sala cerrada o abierta en otra pestaña. Vuelve a abrirla desde la fuente de invitados.');
+    else if (data.type === 'tick') {
+      if (!sending) return;
+      const tick = performance.now();
+      if (lastTick && tick - lastTick > 55) stalls++;
+      lastTick = tick;
+      render();
+    } else handle(data);
+  };
+  $('exit').hidden = false;
+}
+function connectGuest(auth, handle) {
+  ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/join');
   ws.onopen = () => send(auth);
   ws.onmessage = (ev) => {
     if (!finished) handle(JSON.parse(ev.data));
   };
   ws.onclose = () =>
     finish(
-      director
-        ? 'Sala cerrada o abierta en otra pestaña. Vuelve a abrirla desde la fuente de invitados.'
-        : 'La sala está llena, ha terminado o la invitación ha caducado. Vuelve a abrir tu enlace para reconectar.',
+      'La sala está llena, ha terminado o la invitación ha caducado. Vuelve a abrir tu enlace para reconectar.',
     );
   $('exit').hidden = false;
 }
@@ -190,15 +210,7 @@ function createHost() {
       worklet = new AudioWorkletNode(audio, 'program-audio');
       // No sound on this output. Local monitoring is a separate opt-in path.
       program.connect(worklet).connect(audio.destination);
-      worklet.port.onmessage = ({ data }) => {
-        if (!sending || ws.readyState !== WebSocket.OPEN) return;
-        if (ws.bufferedAmount < 256000) ws.send(data);
-        // Follow the audio clock even if the browser throttles page timers.
-        const tick = performance.now();
-        if (lastTick && tick - lastTick > 55) stalls++;
-        lastTick = tick;
-        render();
-      };
+      relay.postMessage(worklet.port, [worklet.port]);
       return true;
     })
     .catch(() => false);
@@ -250,7 +262,7 @@ function createHost() {
     notice('Preparando enlace público…');
     send({ type: 'tunnel' });
   };
-  connect('/director', { key }, (msg) => {
+  connectDirector((msg) => {
     if (msg.type === 'frame') {
       busy = false;
       if (!msg.ok) {
@@ -490,11 +502,13 @@ function refresh() {
   if (!sending && live.length) {
     delivered = cost = stalls = lastTick = 0;
     measuredAt = performance.now();
+    relay.postMessage(true);
     timer = setInterval(render, 250);
   }
   if (sending && !live.length) {
     clearInterval(timer);
     $('rate').textContent = quality.profile.height + 'p';
+    relay.postMessage(false);
     send({ type: 'clear' });
     stage.width = stage.width;
   }
@@ -502,7 +516,7 @@ function refresh() {
   render();
 }
 function render() {
-  if (!sending || ws.readyState !== WebSocket.OPEN) return;
+  if (!sending || finished) return;
   const now = performance.now();
   if (now - measuredAt >= 1000) {
     const label = quality.profile.height + 'p · ';
@@ -511,11 +525,11 @@ function render() {
       : busy
         ? 'Vídeo en pausa'
         : label + 'Estático';
-    if (quality.sample(delivered, cost, stalls)) resizeStage();
+    if (quality.sample(delivered, cost, stalls, now - measuredAt)) resizeStage();
     delivered = cost = stalls = 0;
     measuredAt = now;
   }
-  if (busy || now < nextFrame || ws.bufferedAmount > 128000) return;
+  if (busy || now < nextFrame) return;
   const live = [...people.values()].filter((p) => p.live);
   const moving = live.some((p) => p.camera || p.screen);
   if (
@@ -548,12 +562,12 @@ function render() {
       // Resolve the blob before enqueueing it. A pending blob read on the
       // WebSocket would hold subsequent PCM and control messages behind it.
       const packet = blob && (await new Blob([jpegTag, blob]).arrayBuffer().catch(() => null));
-      if (!packet || !sending || current !== revision || ws.readyState !== WebSocket.OPEN) {
+      if (!packet || !sending || current !== revision || finished) {
         busy = false;
         dirty = true;
         return;
       }
-      ws.send(packet);
+      relay.postMessage(packet, [packet]);
     },
     'image/jpeg',
     quality.profile.quality,
@@ -732,7 +746,7 @@ function createGuest() {
         p.retry = setTimeout(recover, state === 'failed' ? 200 : 3000);
       }
     };
-    connect('/join', { key, name }, (msg) => {
+    connectGuest({ key, name }, (msg) => {
       if (Number.isInteger(msg.profile) && profiles[msg.profile] && p.profile !== msg.profile) {
         p.profile = msg.profile;
         limitSenders(p);

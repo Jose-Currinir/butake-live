@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const ffmpeg = process.env.FFMPEG || 'ffmpeg';
 const duration = Number(process.env.STUDIO_STRESS_SECONDS || 0);
 
@@ -130,6 +130,33 @@ async function run({ host, exited, record, errors, recording }) {
     timings: report.timings,
     bytes: report.record_bytes,
   };
+  const file = recording();
+  // The synthetic mic is a continuous tone. Exclude preroll and shutdown.
+  const scan = spawnSync(
+    ffmpeg,
+    [
+      '-hide_banner',
+      '-nostats',
+      '-ss',
+      String(first.elapsed_s),
+      '-t',
+      String(last.elapsed_s - first.elapsed_s),
+      '-i',
+      file,
+      '-vn',
+      '-af',
+      'silencedetect=noise=-35dB:d=0.04',
+      '-f',
+      'null',
+      '-',
+    ],
+    { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+  );
+  assert.equal(scan.status, 0, 'audio scan failed');
+  assert.match(scan.stderr, /Audio:/, 'no audio track');
+  summary.audioGapsMs = Array.from(scan.stderr.matchAll(/silence_duration: ([0-9.]+)/g), (match) =>
+    Math.round(Number(match[1]) * 1000),
+  );
   console.log(summary);
   fs.writeFileSync(path.join(output, 'summary.json'), JSON.stringify(summary, null, 2));
   assert.deepEqual(errors, []);
@@ -140,7 +167,6 @@ async function run({ host, exited, record, errors, recording }) {
     assert.ok(data[i].video_frames[0] > data[i - 5].video_frames[0], 'looping video stalled');
     assert.ok(data[i].encoded > data[i - 5].encoded, 'encoder stalled');
   }
-  const file = recording();
   for (const t of [first.elapsed_s, (first.elapsed_s + last.elapsed_s) / 2, last.elapsed_s - 1]) {
     const frame = execFileSync(ffmpeg, [
       '-v',

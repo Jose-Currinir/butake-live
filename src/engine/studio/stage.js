@@ -24,10 +24,13 @@ class QualityController {
   }
   // Count consecutive one-second windows. Sparse camera frames alone do
   // not imply overload. Acknowledge time includes encoding and native decode.
-  sample(count, milliseconds, stalls) {
+  sample(count, milliseconds, stalls, elapsed = 1000) {
     if (this.mode !== 'auto') return false;
     const cost = count ? milliseconds / count : 0;
-    const loaded = stalls >= 3 || (count >= 3 && cost > 900 / this.profile.fps);
+    // At 30 fps, a 31 ms turnaround still leaves time for the next frame.
+    // Only downshift when the delay also causes missed frame deadlines.
+    const belowTarget = (count * 1000) / elapsed < this.profile.fps * 0.92;
+    const loaded = stalls >= 3 || (count > 0 && belowTarget && cost > 900 / this.profile.fps);
     const spare = count >= 3 && stalls === 0 && cost < 650 / (profiles[this.index + 1]?.fps || 30);
     this.pressure = loaded ? this.pressure + 1 : 0;
     this.headroom = spare ? this.headroom + 1 : 0;

@@ -62,34 +62,23 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     assert.ok(link, 'Studio URL missing');
     const host = await page();
     await host.addInitScript(() => {
-      const send = WebSocket.prototype.send;
+      const send = Worker.prototype.postMessage;
       window.transfer = { frames: 0, bytes: 0, peakPending: 0 };
-      let pending = 0,
-        lastAudio;
-      WebSocket.prototype.send = function (data) {
+      let pending = 0;
+      Worker.prototype.postMessage = function (data, ...args) {
         if (!this.tracked) {
           this.tracked = true;
-          this.addEventListener('message', (ev) => {
-            if (JSON.parse(ev.data).type === 'frame') pending--;
+          this.addEventListener('message', ({ data }) => {
+            if (data.type === 'frame') pending--;
+            if (data.type === 'tick') window.transfer.maxAudioGapMs = data.maxAudioGapMs;
           });
         }
-        const size = data.size || data.byteLength || 0;
-        if (size === 1921) {
-          const now = performance.now();
-          if (lastAudio) {
-            window.transfer.maxAudioGapMs = Math.max(
-              window.transfer.maxAudioGapMs || 0,
-              Math.round(now - lastAudio),
-            );
-          }
-          lastAudio = now;
-        }
-        if (size > 2000) {
+        if (data instanceof ArrayBuffer) {
           window.transfer.peakPending = Math.max(window.transfer.peakPending, ++pending);
           window.transfer.frames++;
-          window.transfer.bytes += size;
+          window.transfer.bytes += data.byteLength;
         }
-        return send.call(this, data);
+        return send.call(this, data, ...args);
       };
     });
     await host.goto(link);
@@ -183,6 +172,13 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       return;
     }
     await pause(1300);
+    // The host UI can stall while the audio clock keeps running.
+    await host.evaluate(() => {
+      const until = performance.now() + 650;
+      while (performance.now() < until) {}
+    });
+    await pause(200);
+    assert.ok(await host.evaluate(() => window.transfer.maxAudioGapMs < 500), 'Audio followed a page stall');
     await a.click('#share');
     await host.waitForFunction(() => document.querySelectorAll('.person video')[1].videoWidth === 640);
     await pause(1700);

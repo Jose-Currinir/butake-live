@@ -28,7 +28,7 @@ El modo automático baja un nivel tras tres intervalos consecutivos de sobrecarg
 
 El indicador junto a la escena cuenta los fotogramas que la aplicación confirma por segundo. Con la escena vacía se detiene el envío. Si solo quedan nombres sin cámara ni pantalla, el panel conserva la última composición y muestra **Estático**. El invitado puede comprobar su cámara en una miniatura mientras comparte pantalla.
 
-El panel usa el reloj de audio para actualizar la escena y tiene un temporizador de respaldo. El navegador o el sistema pueden suspender una pestaña oculta. El trayecto local entre el panel y la aplicación usa JPEG con calidad entre 0,82 y 0,91 y un solo fotograma pendiente. La compresión tiene pérdida. El audio viaja en bloques PCM de 20 ms.
+El panel usa el reloj de audio para actualizar la escena y tiene un temporizador de respaldo. El navegador o el sistema pueden suspender una pestaña oculta. El trayecto local entre el panel y la aplicación usa JPEG con calidad entre 0,82 y 0,91 y un solo fotograma pendiente. La compresión tiene pérdida. Un Web Worker recibe los bloques PCM de 20 ms directamente del procesador de audio para evitar que las pausas de la interfaz interrumpan su envío.
 
 Ante un corte de WebRTC, el invitado intenta renovar la conexión hasta dos veces mientras siga abierta la señalización. Si el anfitrión detecta un fallo definitivo, devuelve al invitado a la sala de espera. Tras recuperar la conexión hay que darle paso otra vez. Si se cierra la sesión, hace falta abrir una invitación vigente.
 
@@ -94,7 +94,7 @@ Los resultados se escriben en `target/guest-stress` o en la carpeta indicada con
 
 - `guests.jsonl` registra los contadores de WebRTC, el modo gráfico y la resolución cada cinco segundos.
 - `engine.json` contiene las muestras de la aplicación y los tiempos de renderizado de toda la sesión.
-- `summary.json` resume el rendimiento. La CPU y la memoria corresponden a la aplicación. Chrome se ejecuta aparte. La utilización de GPU, cuando está disponible, corresponde al sistema. El intervalo máximo entre envíos PCM mide el ritmo de entrega del navegador.
+- `summary.json` resume el rendimiento. La CPU y la memoria corresponden a la aplicación. Chrome se ejecuta aparte. La utilización de GPU, cuando está disponible, corresponde al sistema. El intervalo máximo entre envíos PCM mide el ritmo de entrega del navegador. `audioGapsMs` indica los silencios de al menos 40 ms detectados por FFmpeg bajo −35 dB en el tono grabado durante el periodo de medición.
 
 Los resultados de una grabación local con medios sintéticos no miden una conexión a Internet. Repite la prueba en el PC de emisión para evaluar su GPU, su codificador y su carga habitual.
 

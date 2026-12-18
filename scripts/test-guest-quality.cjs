@@ -45,3 +45,9 @@ test('Manual quality survives load changes and can return to automatic', () => {
   for (let i = 0; i < 3; i++) quality.sample(12, 950, 6);
   assert.equal(quality.index, 1);
 });
+
+test('Keep 1080p while the panel delivers its target rate even near the time budget', () => {
+  const quality = new QualityController();
+  for (let i = 0; i < 60; i++) quality.sample(30, 960, 0, 1005);
+  assert.equal(quality.index, 2);
+});

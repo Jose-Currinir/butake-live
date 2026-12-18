@@ -80,6 +80,7 @@ impl Studio {
                         ("cache-control","no-store"),("referrer-policy","no-referrer"),
                         ("content-security-policy","default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'"),
                     ],Html(include_str!("index.html")))))
+                    .route("/relay.js",get(async || ([("content-type","text/javascript")],include_str!("relay.js"))))
                     .route("/stage.js",get(async || ([("content-type","text/javascript")],include_str!("stage.js"))))
                     .route("/studio.js",get(async || ([("content-type","text/javascript")],include_str!("studio.js"))))
                     .route("/mix.js",get(async || ([("content-type","text/javascript")],include_str!("mix.js"))))
