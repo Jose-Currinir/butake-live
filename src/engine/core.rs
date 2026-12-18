@@ -405,6 +405,7 @@ struct Inner {
     last_record_error: Mutex<Arc<Mutex<Option<String>>>>,
     render_fps_x100: AtomicU32,
     frames_lagged: AtomicU64,
+    benchmark: std::sync::OnceLock<Mutex<Vec<[f64; 3]>>>,
     running: AtomicBool,
     cpu: Mutex<CpuSampler>,
     gpu: Mutex<GpuSampler>,
@@ -637,6 +638,7 @@ impl Engine {
             last_record_error: Default::default(),
             render_fps_x100: AtomicU32::new(0),
             frames_lagged: AtomicU64::new(0),
+            benchmark: Default::default(),
             running: AtomicBool::new(true),
             cpu: Mutex::new(CpuSampler::default()),
             gpu: Mutex::new(GpuSampler::default()),
@@ -926,6 +928,19 @@ impl Engine {
                 Some((source.id, health))
             })
             .collect()
+    }
+
+    /// Solo el selftest solicita tiempos de composición, envío y ciclo completo (ms).
+    pub fn take_frame_timings(&self) -> Vec<[f64; 3]> {
+        std::mem::take(&mut *self.inner.benchmark.get_or_init(Default::default).lock())
+    }
+
+    pub fn video_generations(&self, scene: &Scene) -> Vec<u64> {
+        let slots = self.inner.capture_slots.lock();
+        scene.sources.iter().filter_map(|source| {
+            let SourceKind::Video { path, .. } = &source.kind else { return None };
+            Some(slots.get(&CaptureKey::Video(path.clone())).map_or(0, |s| s.raw.generation()))
+        }).collect()
     }
 
     // ----- preview -----
@@ -1866,13 +1881,15 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
     let mut fps_frames = 0u32;
     let mut next_adapt = Instant::now();
     let mut render_failures = 0u64;
-    let profile = super::frame_timings_enabled();
+    let log_timings = super::frame_timings_enabled();
 
     loop {
         let Some(inner) = weak.upgrade() else { break };
         if !inner.running.load(Ordering::Relaxed) {
             break;
         }
+        let benchmark = inner.benchmark.get();
+        let profile = log_timings || benchmark.is_some();
         let begin = profile.then(Instant::now);
         let video = inner.video.lock().clone();
         let vertical = *inner.vertical.lock();
@@ -2270,6 +2287,12 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             let total = end.saturating_duration_since(begin);
             let other = total.saturating_sub(program).saturating_sub(preview).saturating_sub(submit);
             let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            if let Some(samples) = benchmark {
+                samples.lock().push([ms(program), ms(submit), ms(total)]);
+            }
+            if !log_timings {
+                continue;
+            }
             log::info!(
                 "frame live={is_live:?} saltados={skipped} programa={:.2} preview={:.2} envío_vt={:.2} otros={:.2} total={:.2} margen={:.2} ms",
                 ms(program),

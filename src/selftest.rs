@@ -143,11 +143,26 @@ pub fn run(args: &[String]) -> i32 {
         let device_id = arg_value(args, "--camera-id").unwrap_or_default();
         scene.sources.push(Source::new("Cámara", SourceKind::Camera { device_id }, canvas));
     }
+    let secondary = arg_value(args, "--second-video");
+    let multi = secondary.is_some();
     if let Some(path) = arg_value(args, "--video") {
         // Vídeo en bucle en el cuadrante inferior derecho; su audio sustituye al tono de prueba.
         let mut src = Source::new("Vídeo", SourceKind::Video { path, looping: true, muted: false }, canvas);
         (src.x, src.y, src.w, src.h) = (640.0, 360.0, 640.0, 360.0);
+        if let Some(other) = secondary {
+            if canvas != (1920, 1080) || matches!(&src.kind, SourceKind::Video { path, .. } if path == &other) {
+                eprintln!("Se necesitan dos vídeos distintos y un lienzo 1080p");
+                return 1;
+            }
+            src.set_rect((32., 224., 1280., 720.));
+            let mut pip = Source::new("Segundo vídeo", SourceKind::Video { path: other, looping: true, muted: true }, canvas);
+            pip.set_rect((1344., 48., 544., 306.));
+            scene.sources.push(pip);
+        }
         scene.sources.push(src);
+    } else if multi {
+        eprintln!("--second-video requiere --video");
+        return 1;
     }
     if let Some(path) = arg_value(args, "--image") {
         let mut src = Source::new("Logo", SourceKind::Image { path }, canvas);
@@ -163,7 +178,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     if flag(args, "--countdown") {
         // Cuenta atrás de 3 s que arranca ya: permite ver el cambio de texto cada segundo.
-        let mut countdown = crate::config::Countdown { duration_secs: 3, ..Default::default() };
+        let mut countdown = crate::config::Countdown { duration_secs: if multi { 3600 } else { 3 }, ..Default::default() };
         countdown.style.prefix = "Empezamos en".into();
         countdown.style.end_text = "¡Empezamos!".into();
         countdown.start(crate::config::now_ms());
@@ -184,7 +199,9 @@ pub fn run(args: &[String]) -> i32 {
     }
     let chat_ms: Option<u64> = arg_value(args, "--chat").and_then(|v| v.parse().ok());
     if chat_ms.is_some() {
-        scene.sources.push(Source::new("Chat", SourceKind::ChatFeed(Default::default()), canvas));
+        let mut chat = Source::new("Chat", SourceKind::ChatFeed(Default::default()), canvas);
+        if multi { chat.set_rect((1344., 380., 544., 660.)); }
+        scene.sources.push(chat);
     }
     // Efectos sobre la cámara o el vídeo: círculo con borde y sombra, y quitar el fondo.
     for source in scene.sources.iter_mut().filter(|s| s.kind.supports_background_removal()) {
@@ -205,6 +222,13 @@ pub fn run(args: &[String]) -> i32 {
         config.vertical.width = height;
         config.vertical.height = width;
         config.vertical.bitrate_kbps = kbps;
+    }
+    if multi {
+        for source in &mut scene.sources {
+            if matches!(source.kind, SourceKind::Countdown(_)) {
+                source.set_rect((50., 950., 440., 120.));
+            }
+        }
     }
     config.active_scene = scene.id;
     config.scenes = vec![scene];
@@ -334,13 +358,18 @@ pub fn run(args: &[String]) -> i32 {
             Some((converted, total))
         })
     });
+    let mut timings = Vec::new();
+    if report.is_some() {
+        engine.take_frame_timings();
+    }
     let start = std::time::Instant::now();
     for i in 0..secs {
         for tick in 0..10 {
             if report.is_some() {
                 let phase = ((10 * i + tick) % 40) as f32 / 20.0;
                 let x = (width as f32 - 200.0) * (1.0 - (phase - 1.0).abs());
-                engine.set_source_geometry(bar_id, crate::config::Canvas::Main, (x, 100.0, 200.0, 200.0), Default::default());
+                let rect = if multi { (x, 194., 200., 16.) } else { (x, 100., 200., 200.) };
+                engine.set_source_geometry(bar_id, crate::config::Canvas::Main, rect, Default::default());
             }
             // Mantiene vivo el preview (en la app lo marca la ventana al pintarse).
             if preview {
@@ -400,9 +429,14 @@ pub fn run(args: &[String]) -> i32 {
         let elapsed_s = start.elapsed().as_secs_f64();
         let s = engine.stats();
         if report.is_some() {
+            let interval = engine.take_frame_timings();
+            if i > 0 {
+                timings.extend(interval);
+            }
             let encoder = s.encoders.first();
             samples.push(serde_json::json!({
                 "elapsed_s": elapsed_s,
+                "video_frames": engine.video_generations(&config.scenes[0]),
                 "render_fps": s.render_fps, "encoded": s.frames_encoded,
                 "failed": s.frames_failed, "lagged": s.frames_lagged,
                 "cpu_percent": s.cpu_percent, "memory_mb": s.mem_mb,
@@ -474,6 +508,8 @@ pub fn run(args: &[String]) -> i32 {
         let bytes = path.as_ref().and_then(|p| p.metadata().ok()).map_or(0, |m| m.len());
         let data = serde_json::json!({
             "width": width, "height": height, "target_fps": fps,
+            "source_count": config.scenes[0].sources.len(),
+            "timings": timing_summary(&timings, fps),
             "preview": preview, "preview_size": preview_size,
             "record_bytes": bytes, "samples": samples, "bgra": conversion,
         });
@@ -486,6 +522,34 @@ pub fn run(args: &[String]) -> i32 {
         println!("ARCHIVO {}", path.display());
     }
     0
+}
+
+fn timing_summary(samples: &[[f64; 3]], fps: u32) -> serde_json::Value {
+    if samples.is_empty() { return serde_json::Value::Null; }
+    let summary = |column: usize| {
+        let mut values: Vec<_> = samples.iter().map(|s| s[column]).collect();
+        values.sort_unstable_by(f64::total_cmp);
+        serde_json::json!({
+            "mean_ms": values.iter().sum::<f64>() / values.len() as f64,
+            "p95_ms": values[(values.len() * 95).div_ceil(100) - 1],
+        })
+    };
+    serde_json::json!({
+        "frames": samples.len(),
+        "over_budget": samples.iter().filter(|s| s[2] > 1000.0 / fps as f64).count(),
+        "program": summary(0), "submit": summary(1), "total": summary(2),
+    })
+}
+
+#[test]
+fn timings_count_slow_frames_and_use_nearest_rank() {
+    let mut samples = vec![[3., 1., 4.]; 19];
+    samples.insert(0, [17., 1., 20.]);
+    let summary = timing_summary(&samples, 60);
+    assert_eq!(summary["over_budget"], 1);
+    assert_eq!(summary["total"]["p95_ms"], 4.0);
+    assert_eq!(timing_summary(&samples, 30)["over_budget"], 0);
+    assert!(timing_summary(&[], 60).is_null());
 }
 
 /// Guarda un frame (NV12 o BGRA) como PNG.
