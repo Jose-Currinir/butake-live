@@ -227,6 +227,7 @@ fn encoder_name(kind: EncoderKind, status: Option<&EncoderStatus>) -> String {
         match kind {
             EncoderKind::H264Hardware => "Media Foundation H.264",
             EncoderKind::HevcHardware => "Media Foundation HEVC",
+            EncoderKind::Av1Hardware => "Media Foundation AV1",
             EncoderKind::H264Software => tr("Media Foundation H.264 por software (CPU)", "Media Foundation H.264 software (CPU)"),
         },
         "GPU",

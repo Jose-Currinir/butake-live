@@ -222,7 +222,7 @@ impl Engine {
         log::warn!("Twitch Enhanced Broadcasting no disponible: {reason}");
         *self.inner.enhanced.state.lock() = Some(EnhancedState::Fallback(reason));
         let out = &config.output;
-        let fits = !out.encoder.is_hevc() && config.canvas_bitrate(Canvas::Main) <= dest.platform.max_bitrate_kbps();
+        let fits = !out.encoder.needs_enhanced_rtmp() && config.canvas_bitrate(Canvas::Main) <= dest.platform.max_bitrate_kbps();
         let added = if fits && !config.has_twitch_only_sources() {
             self.add_regular_destination(dest, config)
         } else {
@@ -268,7 +268,7 @@ impl Engine {
             fps: (fps / first_div).max(1),
             video_kbps: first.kbps,
             audio_kbps: out.audio_bitrate_kbps,
-            hevc: first.kind.is_hevc(),
+            codec: first.kind.into(),
         }));
         let mut tracks = Vec::with_capacity(plan.tracks.len());
         let mut sizes: [Option<(u32, u32)>; 2] = [None, None];
@@ -316,7 +316,7 @@ impl Engine {
         let target = Destination { server: plan.server.clone(), key: plan.key.clone(), ..dest.clone() };
         let options = BroadcastOptions {
             // Sin `fourCcList`: cada paquete multipista lleva el FourCC de su códec.
-            hevc: false,
+            codec: crate::engine::flv::VideoCodec::H264,
             auto_reconnect: out.auto_reconnect,
             // Unos 35 s de reintentos; después se pide otra configuración a
             // Twitch (su autorización puede haber caducado) y se empieza de nuevo.
@@ -801,7 +801,7 @@ pub(super) mod tests {
         let workers = OutputWorkers::default();
         let broadcaster = Broadcaster::start(
             workers.clone(), &[dest],
-            BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+            BroadcastOptions { codec: crate::engine::flv::VideoCodec::H264, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
             Headers::default(), Arc::new(move |track, need| { let _ = request.send((track, need)); }),
         );
         let timeout = Duration::from_secs(5);

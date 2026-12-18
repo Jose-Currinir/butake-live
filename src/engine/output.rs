@@ -167,8 +167,8 @@ struct Output {
 
 #[derive(Clone, Copy)]
 pub struct BroadcastOptions {
-    /// Anuncia HEVC al conectar (`fourCcList`).
-    pub hevc: bool,
+    /// Anuncia HEVC o AV1 al conectar (`fourCcList`).
+    pub codec: crate::engine::flv::VideoCodec,
     pub auto_reconnect: bool,
     /// Reintentos antes de abandonar (`None`: mientras dure la emisión).
     pub max_reconnect_attempts: Option<u32>,
@@ -274,7 +274,7 @@ impl Broadcaster {
             stop: stop.clone(),
             server: dest.server.clone(),
             key: dest.key.clone(),
-            hevc: self.options.hevc,
+            codec: self.options.codec,
             auto_reconnect: self.options.auto_reconnect,
             max_attempts: self.options.max_reconnect_attempts,
             audio_rate: dest.platform.audio_rate(),
@@ -474,7 +474,7 @@ struct Worker {
     stop: Arc<AtomicBool>,
     server: String,
     key: String,
-    hevc: bool,
+    codec: crate::engine::flv::VideoCodec,
     auto_reconnect: bool,
     max_attempts: Option<u32>,
     audio_rate: u32,
@@ -601,7 +601,7 @@ impl Worker {
     fn run(self) {
         let mut attempt = 0u32;
         while !self.stopped() {
-            let error = match RtmpClient::connect(&self.server, &self.key, self.hevc) {
+            let error = match RtmpClient::connect(&self.server, &self.key, self.codec) {
                 Ok(client) => {
                     attempt = 0;
                     match self.publish(client) {
@@ -808,7 +808,7 @@ mod tests {
         let timeout = Duration::from_secs(3);
         let workers = OutputWorkers::default();
         let broadcaster = Broadcaster::start(
-            workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+            workers.clone(), &[dest], BroadcastOptions { codec: crate::engine::flv::VideoCodec::H264, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
             Headers::default(), Arc::new(move |_, _| {
                 ready.send(()).unwrap();
                 resume.recv_timeout(timeout).unwrap();
@@ -838,11 +838,11 @@ mod tests {
             let (ready, live) = bounded(1);
             let timeout = Duration::from_secs(3);
             let workers = OutputWorkers::default();
-            let info = flv::StreamInfo { width: 1080, height: 1920, fps: 30, video_kbps: 6000, audio_kbps: 160, hevc: false };
+            let info = flv::StreamInfo { width: 1080, height: 1920, fps: 30, video_kbps: 6000, audio_kbps: 160, codec: crate::engine::flv::VideoCodec::H264 };
             let mut headers = Headers::default();
             headers.update(&flv::metadata_packet(&info));
             let broadcaster = Broadcaster::start(
-                workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+                workers.clone(), &[dest], BroadcastOptions { codec: crate::engine::flv::VideoCodec::H264, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
                 headers, Arc::new(move |_, _| { ready.try_send(()).ok(); }),
             );
             live.recv_timeout(timeout).unwrap();
@@ -878,7 +878,7 @@ mod tests {
         dest.key = "local".into();
         let workers = OutputWorkers::default();
         let broadcaster = Broadcaster::start(
-            workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+            workers.clone(), &[dest], BroadcastOptions { codec: crate::engine::flv::VideoCodec::H264, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
             Headers::default(), Arc::new(|_, _| {}),
         );
         let socket = connected.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -953,7 +953,7 @@ mod tests {
         let mut broadcaster = Broadcaster::start(
             OutputWorkers::default(),
             &[],
-            BroadcastOptions { hevc: false, auto_reconnect: true, max_reconnect_attempts: Some(1), video_tracks: 1 },
+            BroadcastOptions { codec: crate::engine::flv::VideoCodec::H264, auto_reconnect: true, max_reconnect_attempts: Some(1), video_tracks: 1 },
             Headers::default(),
             Arc::new(|_, _| {}),
         );

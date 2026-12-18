@@ -3223,14 +3223,14 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
         } else if dest.server.trim().is_empty() {
             problems.push(trf!("{}: falta la URL del servidor.", "{}: server URL missing.", dest.name));
         } else if config.dest_canvas(dest) == Canvas::Main
-            && config.output.encoder.is_hevc()
-            && !dest.platform.supports_hevc()
+            && config.output.encoder.needs_enhanced_rtmp()
+            && !dest.platform.supports_enhanced_rtmp()
             && !dest.uses_enhanced(config)
         {
             problems.push(trf!(
-                "{} no admite HEVC: elige H.264 en Ajustes → Salida.",
-                "{} doesn't support HEVC: choose H.264 in Settings → Output.",
-                dest.name
+                "{} no admite {}: elige H.264 en Ajustes → Salida.",
+                "{} doesn't support {}: choose H.264 in Settings → Output.",
+                dest.name, config.output.encoder.codec_name()
             ));
         }
         if dest.test_mode() {
@@ -3771,10 +3771,10 @@ impl Dock {
         // Twitch con Enhanced Broadcasting lleva sus propios codificadores.
         let enhanced = dest.uses_enhanced(&m.config);
         let enhanced_state = if enhanced && m.stats.streaming { m.stats.enhanced.clone() } else { None };
-        let hevc_unsupported = !enhanced
+        let codec_unsupported = !enhanced
             && canvas == Canvas::Main
-            && m.config.output.encoder.is_hevc()
-            && !dest.platform.supports_hevc();
+            && m.config.output.encoder.needs_enhanced_rtmp()
+            && !dest.platform.supports_enhanced_rtmp();
         let over_bitrate = !enhanced && m.config.canvas_bitrate(canvas) > dest.platform.max_bitrate_kbps();
         let (status, status_color, detail): (String, Hsla, Option<String>) = match stat.and_then(|s| Some((s, s.state.clone()?))) {
             Some((s, DestState::Live)) => {
@@ -3821,8 +3821,8 @@ impl Dock {
             None if !dest.is_configured() => {
                 (tr("Falta la clave de emisión", "Stream key missing").into(), theme.muted_foreground, None)
             }
-            None if hevc_unsupported && dest.enabled => {
-                (tr("No admite HEVC: usa H.264", "No HEVC support: use H.264").into(), palette::warn(), None)
+            None if codec_unsupported && dest.enabled => {
+                (trf!("No admite {}: usa H.264", "No {} support: use H.264", m.config.output.encoder.codec_name()), palette::warn(), None)
             }
             None if over_bitrate && dest.enabled => (
                 trf!(
@@ -3940,7 +3940,7 @@ impl Dock {
             .on_click(on(main, |m, _: &ClickEvent, window, cx| m.toggle_record(window, cx)));
         let summary = format!(
             "{} · {} kbps · AAC {} kbps",
-            if m.config.output.encoder.is_hevc() { "HEVC" } else { "H.264" },
+            m.config.output.encoder.codec_name(),
             m.config.output.video_bitrate_kbps,
             m.config.output.audio_bitrate_kbps
         );

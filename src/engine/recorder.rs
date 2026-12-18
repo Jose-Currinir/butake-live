@@ -247,7 +247,7 @@ impl Rebase {
 }
 
 fn video_header_len(pkt: &MediaPacket) -> usize {
-    if pkt.data.first().is_some_and(|b| b & 0x80 != 0) { 8 } else { 5 }
+    if video_fourcc(pkt) == Some(b"hvc1") { 8 } else { 5 }
 }
 
 trait Container: Send {
@@ -366,7 +366,7 @@ struct MovieIndex {
     height: u32,
     fps: u32,
     audio_bitrate: u32,
-    hevc: bool,
+    codec: crate::engine::flv::VideoCodec,
     video_config: Vec<u8>,
     /// Configuraciones del códec que llegaron con la grabación en marcha (al
     /// recrearse la sesión de VideoToolbox puede cambiar su SPS/PPS) y la
@@ -412,7 +412,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
                 height: info.height,
                 fps: info.fps.max(1),
                 audio_bitrate: info.audio_kbps * 1000,
-                hevc: info.hevc,
+                codec: info.codec,
                 video_config: Vec::new(),
                 later_configs: Vec::new(),
                 video: TrackIndex::default(),
@@ -503,6 +503,11 @@ impl<W: Write + Seek + Durable> Mp4Writer<W> {
     }
 }
 
+fn video_fourcc(pkt: &MediaPacket) -> Option<&[u8]> {
+    (pkt.data.first()? & 0x80 != 0).then_some(())?;
+    pkt.data.get(1..5)
+}
+
 impl MovieIndex {
     // Completa la duración de la última muestra de cada pista una sola vez.
     fn finish_timing(&mut self) -> std::io::Result<()> {
@@ -562,7 +567,11 @@ impl MovieIndex {
                                 let configs = std::iter::once(&self.video_config).chain(self.later_configs.iter().map(|(_, c)| c));
                                 put32(b, 1 + self.later_configs.len() as u32);
                                 let (entry, config_box) =
-                                    if self.hevc { (b"hvc1", b"hvcC") } else { (b"avc1", b"avcC") };
+                                    match self.codec {
+                                        super::flv::VideoCodec::H264 => (b"avc1", b"avcC"),
+                                        super::flv::VideoCodec::Hevc => (b"hvc1", b"hvcC"),
+                                        super::flv::VideoCodec::Av1 => (b"av01", b"av1C"),
+                                    };
                                 for config in configs {
                                 mp4_box(b, entry, |b| {
                                     b.bytes.extend_from_slice(&[0; 6]);
@@ -748,14 +757,18 @@ impl MovieIndex {
     /// Cabecera del códec: la primera, o una distinta con la grabación en marcha.
     fn video_header(&mut self, pkt: &MediaPacket) {
         let config = pkt.data.get(5..).unwrap_or_default();
-        let hevc = video_header_len(pkt) == 8;
+        let codec = match video_fourcc(pkt) {
+            Some(b"av01") => super::flv::VideoCodec::Av1,
+            Some(b"hvc1") => super::flv::VideoCodec::Hevc,
+            _ => super::flv::VideoCodec::H264,
+        };
         if self.video_config.is_empty() {
             self.video_config.extend_from_slice(config);
-            self.hevc = hevc;
+            self.codec = codec;
             return;
         }
         let current = self.later_configs.last().map_or(&self.video_config, |(_, c)| c);
-        if config.is_empty() || hevc != self.hevc || current.as_slice() == config {
+        if config.is_empty() || codec != self.codec || current.as_slice() == config {
             return;
         }
         let at = self.video.count;
@@ -774,7 +787,7 @@ impl MovieIndex {
     fn add(&mut self, ts_ms: u32, pkt: &MediaPacket, at: usize, offset: u64, size: u32) -> std::io::Result<()> {
         let index = self;
         if pkt.kind == PacketKind::Video {
-            let cts_ms = if at >= 3 {
+            let cts_ms = if at >= 3 && index.codec != super::flv::VideoCodec::Av1 {
                 let b0 = pkt.data[at - 3];
                 let sign = if b0 & 0x80 != 0 { 0xFF } else { 0x00 };
                 i32::from_be_bytes([sign, b0, pkt.data[at - 2], pkt.data[at - 1]]) as u32
@@ -917,8 +930,29 @@ mod tests {
     use crate::engine::flv;
 
     #[test]
+    fn av1_mp4_preserves_obus_and_has_no_composition_offset() {
+        use crate::engine::av1::{BLUE, Packetizer};
+        let info = StreamInfo { width: 64, height: 64, fps: 25, video_kbps: 500, audio_kbps: 128, codec: flv::VideoCodec::Av1 };
+        let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
+        let mut av1 = Packetizer::default();
+        for ts in [0, 40, 80] {
+            av1.emit(BLUE, ts, false, |pkt| mp4.packet(ts, &pkt).unwrap()).unwrap();
+        }
+        mp4.finish().unwrap();
+        let data = mp4.w.into_inner();
+        for tag in [b"av01", b"av1C"] {
+            assert!(data.windows(4).any(|w| w == tag));
+        }
+        assert!(!data.windows(4).any(|w| w == b"ctts"));
+        assert_eq!(data.windows(BLUE.len() - 2).filter(|w| *w == &BLUE[2..]).count(), 3);
+        if let Some(path) = std::env::var_os("MIDULIVE_AV1_TEST_MP4") {
+            std::fs::write(path, data).unwrap();
+        }
+    }
+
+    #[test]
     fn video_timing_preserves_short_and_long_gaps() {
-        let info = StreamInfo { width: 320, height: 180, fps: 60, video_kbps: 1000, audio_kbps: 128, hevc: false };
+        let info = StreamInfo { width: 320, height: 180, fps: 60, video_kbps: 1000, audio_kbps: 128, codec: crate::engine::flv::VideoCodec::H264 };
         let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
         for ts in [5, 21, 38, 293, 549, 549, 500, u32::MAX] {
             mp4.packet(ts, &flv::video_frame(&[1], true, ts, 0, false)).unwrap();
@@ -948,7 +982,7 @@ mod tests {
 
     #[test]
     fn mp4_preserves_audio_start_and_discontinuities() {
-        let info = StreamInfo { width: 320, height: 180, fps: 60, video_kbps: 1000, audio_kbps: 128, hevc: false };
+        let info = StreamInfo { width: 320, height: 180, fps: 60, video_kbps: 1000, audio_kbps: 128, codec: crate::engine::flv::VideoCodec::H264 };
         let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
         for ts in [15, 36, 58, 215, 236] {
             mp4.packet(ts, &flv::audio_frame(&[1], ts)).unwrap();
@@ -970,7 +1004,7 @@ mod tests {
     #[ignore = "26 horas de índices a 60 fps con AAC a 48 kHz"]
     fn day_long_recording_writes_full_index_in_blocks() {
         use std::io::{Read, SeekFrom};
-        let info = StreamInfo { width: 1920, height: 1080, fps: 60, video_kbps: 6000, audio_kbps: 128, hevc: false };
+        let info = StreamInfo { width: 1920, height: 1080, fps: 60, video_kbps: 6000, audio_kbps: 128, codec: crate::engine::flv::VideoCodec::H264 };
         let output = BufWriter::new(tempfile::tempfile().unwrap());
         let mut mp4 = Mp4Writer::new(output, &info).unwrap();
         let mut video = flv::video_frame(&[1], true, 0, 0, false);
@@ -1039,7 +1073,7 @@ mod tests {
     #[test]
     fn checkpoints_keep_the_file_readable_if_the_app_dies() {
         use std::io::Read;
-        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 1000, audio_kbps: 128, hevc: false };
+        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 1000, audio_kbps: 128, codec: crate::engine::flv::VideoCodec::H264 };
         let file = tempfile::tempfile().unwrap();
         let mut mp4 = Mp4Writer::new(BufWriter::new(file.try_clone().unwrap()), &info).unwrap();
         mp4.packet(0, &flv::video_sequence_header_track(&[1, 0x64, 0, 0x1f, 0xff], false, 0)).unwrap();
@@ -1098,7 +1132,7 @@ mod tests {
 
     #[test]
     fn a_new_codec_configuration_mid_recording_gets_its_own_description() {
-        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 1000, audio_kbps: 128, hevc: false };
+        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 1000, audio_kbps: 128, codec: crate::engine::flv::VideoCodec::H264 };
         let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
         let header = |config: &[u8]| flv::video_sequence_header_track(config, false, 0);
         let (a, b) = ([1, 0x64, 0, 0x1f, 0xff], [1, 0x64, 0, 0x28, 0xff]);
@@ -1145,7 +1179,7 @@ mod tests {
             drop(encoder);
             packets.extend(rx);
         }
-        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 800, audio_kbps: 128, hevc: false };
+        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 800, audio_kbps: 128, codec: crate::engine::flv::VideoCodec::H264 };
         let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
         let mut rebase = Rebase::default();
         for pkt in &packets {
@@ -1188,7 +1222,7 @@ mod tests {
 
     #[test]
     fn negative_cts_is_sign_extended_in_ctts() {
-        let info = StreamInfo { width: 320, height: 180, fps: 60, video_kbps: 1000, audio_kbps: 128, hevc: false };
+        let info = StreamInfo { width: 320, height: 180, fps: 60, video_kbps: 1000, audio_kbps: 128, codec: crate::engine::flv::VideoCodec::H264 };
         let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
         mp4.packet(0, &flv::video_frame(&[1], true, 0, -16, false)).unwrap();
         mp4.index.finish_timing().unwrap();
@@ -1203,7 +1237,7 @@ mod tests {
     #[test]
     fn a_broken_index_keeps_the_last_checkpoint() {
         use std::io::Read;
-        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 1000, audio_kbps: 128, hevc: false };
+        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 1000, audio_kbps: 128, codec: crate::engine::flv::VideoCodec::H264 };
         let file = tempfile::tempfile().unwrap();
         let mut mp4 = Mp4Writer::new(BufWriter::new(file.try_clone().unwrap()), &info).unwrap();
         mp4.packet(0, &flv::video_sequence_header_track(&[1, 0x64, 0, 0x1f, 0xff], false, 0)).unwrap();
@@ -1234,7 +1268,7 @@ mod tests {
 
     #[test]
     fn checkpoint_index_stays_small_relative_to_the_recording() {
-        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 1000, audio_kbps: 128, hevc: false };
+        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 1000, audio_kbps: 128, codec: crate::engine::flv::VideoCodec::H264 };
         let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
         mp4.checkpoint = Some((0, 1_000_000));
         mp4.pos = mp4.mdat_start + 10_000_000;
@@ -1250,7 +1284,7 @@ mod tests {
 
     #[test]
     fn interleaved_offsets_cross_four_gib() {
-        let info = StreamInfo { width: 320, height: 180, fps: 60, video_kbps: 1000, audio_kbps: 128, hevc: false };
+        let info = StreamInfo { width: 320, height: 180, fps: 60, video_kbps: 1000, audio_kbps: 128, codec: crate::engine::flv::VideoCodec::H264 };
         let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
         let first = mp4.pos;
         for (kind, size) in [(PacketKind::Audio, 128u32), (PacketKind::Video, u32::MAX), (PacketKind::Audio, 80), (PacketKind::Video, 4)] {

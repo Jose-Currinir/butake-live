@@ -46,6 +46,11 @@ pub fn run(args: &[String]) -> i32 {
     if flag(args, "--software") {
         config.output.encoder = EncoderKind::H264Software;
     }
+    #[cfg(windows)]
+    if flag(args, "--av1") {
+        config.output.encoder = EncoderKind::Av1Hardware;
+        config.output.record_codec = crate::config::RecordCodec::Av1;
+    }
     let secs: u64 = arg_value(args, "--secs").and_then(|s| s.parse().ok()).unwrap_or(4);
     let rtmp: Vec<&String> = args.iter().filter(|a| a.starts_with("rtmp")).collect();
 
@@ -437,7 +442,7 @@ fn probe_platforms() -> i32 {
             continue;
         }
         let started = std::time::Instant::now();
-        let outcome = match RtmpClient::connect(server, "midulive-probe-clave-invalida", false) {
+        let outcome = match RtmpClient::connect(server, "midulive-probe-clave-invalida", crate::engine::flv::VideoCodec::H264) {
             Ok(client) => {
                 client.close();
                 "OK    sesión RTMP completa; el servidor aceptó `publish` (valida la clave al recibir vídeo)".to_string()

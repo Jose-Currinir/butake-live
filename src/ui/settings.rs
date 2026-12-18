@@ -1029,10 +1029,13 @@ impl SettingsView {
                 [
                     row(
                         tr("Codificador", "Encoder"),
-                        Some(tr(
+                        Some(if cfg!(windows) {
+                            tr("AV1 requiere un codificador de hardware Media Foundation. Usa AV1 o HEVC solo con destinos Enhanced RTMP.",
+                               "AV1 requires a Media Foundation hardware encoder. Use AV1 or HEVC only with Enhanced RTMP destinations.")
+                        } else { tr(
                             "Hardware = mínimo uso de CPU. HEVC sólo en plataformas con Enhanced RTMP (YouTube).",
                             "Hardware = minimal CPU use. HEVC only on platforms with Enhanced RTMP (YouTube).",
-                        )),
+                        ) }),
                         choice(
                             "encoder",
                             main,
@@ -1070,13 +1073,13 @@ impl SettingsView {
                     ),
                     row(
                         tr("Perfil H.264", "H.264 profile"),
-                        out.encoder.is_hevc().then_some(tr("Sólo se aplica con H.264.", "Only applies to H.264.")),
+                        out.encoder.needs_enhanced_rtmp().then_some(tr("Sólo se aplica con H.264.", "Only applies to H.264.")),
                         choice(
                             "profile",
                             main,
                             H264Profile::ALL.iter().map(|e| (e.label().to_string(), *e)).collect(),
                             out.profile,
-                            out.encoder.is_hevc(),
+                            out.encoder.needs_enhanced_rtmp(),
                             |m, v, cx| {
                                 m.config.output.profile = v;
                                 m.settings_changed(cx);
@@ -1381,10 +1384,7 @@ impl SettingsView {
             on(&main, |m, _: &ClickEvent, _, cx| cx.open_with_system(std::path::Path::new(&m.config.output.record_dir))),
         );
         let app: &App = cx;
-        let codec_name = match codec {
-            RecordCodec::Hevc => "HEVC",
-            RecordCodec::H264 => "H.264",
-        };
+        let codec_name = codec.encoder_kind().codec_name();
         let summary = match quality {
             RecordQuality::High => trf!(
                 "Usa un codificador {codec_name} por hardware propio con calidad constante alta ({}×{} {} fps): texto y detalles nítidos sin depender del bitrate de emisión.",

@@ -1,4 +1,4 @@
-//! Video encoder over the Media Foundation H.264 / HEVC transforms (hardware
+//! Video encoder over the Media Foundation H.264 / HEVC / AV1 transforms (hardware
 //! when there is one, else software).
 //!
 //! A worker thread owns the transform: `encode_at` only queues the frame, so
@@ -248,7 +248,9 @@ impl VideoEncoder {
                 let mut out = Output {
                     sink,
                     track,
-                    hevc: settings.hevc,
+                    hevc: settings.format == mf::VideoFormat::Hevc,
+                    av1: (settings.format == mf::VideoFormat::Av1).then(|| av1_packetizer(&encoder)),
+                    counters: worker_counters.clone(),
                     config: Vec::new(),
                 };
                 let mut recovery = Recovery::default();
@@ -287,6 +289,7 @@ impl VideoEncoder {
                                     if recovery.failed()
                                         && let Some(fresh) = rebuild(&settings, recovery.software())
                                     {
+                                        if out.av1.is_some() { out.av1 = Some(av1_packetizer(&fresh)); }
                                         encoder = fresh;
                                         owe_keyframe = true;
                                     }
@@ -305,6 +308,10 @@ impl VideoEncoder {
             Ok(Ok(hardware)) => hardware,
             Ok(Err(e)) => {
                 let _ = worker.join();
+                if cfg.kind.is_av1() {
+                    bail!("{}: {e}", tr("No se pudo abrir AV1 por hardware. Elige H.264 o actualiza el controlador de la GPU",
+                                         "Hardware AV1 could not start. Choose H.264 or update the GPU driver"));
+                }
                 bail!(
                     "{}: {e}",
                     tr(
@@ -427,7 +434,7 @@ impl Drop for VideoEncoder {
 /// A new encoder for one that keeps failing; `software` skips the hardware one.
 fn rebuild(settings: &VideoSettings, software: bool) -> Option<mf::VideoEncoder> {
     let mut settings = settings.clone();
-    settings.hardware &= !software;
+    settings.hardware &= !software || settings.format == mf::VideoFormat::Av1;
     match mf::VideoEncoder::with_gpu(&settings, platform::d3d::shared()) {
         Ok(encoder) => {
             let kind = if encoder.hardware() {
@@ -449,7 +456,7 @@ fn settings(cfg: &VideoEncoderConfig) -> VideoSettings {
     let fps = cfg.fps.max(1);
     let hevc = cfg.kind.is_hevc();
     VideoSettings {
-        hevc,
+        format: if cfg.kind.is_av1() { mf::VideoFormat::Av1 } else if hevc { mf::VideoFormat::Hevc } else { mf::VideoFormat::H264 },
         hardware: cfg.kind != EncoderKind::H264Software,
         width: cfg.width & !1,
         height: cfg.height & !1,
@@ -470,8 +477,16 @@ fn settings(cfg: &VideoEncoderConfig) -> VideoSettings {
         quality: cfg
             .quality
             .map(|q| (q.clamp(0.0, 1.0) * 100.0).round() as u32),
-        low_latency: cfg.real_time,
+        low_latency: cfg.real_time || cfg.kind.is_av1(),
     }
+}
+
+fn av1_packetizer(encoder: &mf::VideoEncoder) -> crate::engine::av1::Packetizer {
+    let mut packetizer = crate::engine::av1::Packetizer::default();
+    if let Some(header) = encoder.sequence_header() {
+        packetizer.init(&header);
+    }
+    packetizer
 }
 
 /// Turns encoder output into FLV packets.
@@ -479,6 +494,8 @@ struct Output {
     sink: PacketSink,
     track: u8,
     hevc: bool,
+    av1: Option<crate::engine::av1::Packetizer>,
+    counters: Arc<Counters>,
     /// Last decoder configuration record sent (avcC or hvcC).
     config: Vec<u8>,
 }
@@ -487,6 +504,13 @@ impl Output {
     fn emit(&mut self, units: Vec<Encoded>) {
         for unit in units {
             let ts_ms = (unit.time.max(0) / 10_000) as u32;
+            if let Some(av1) = &mut self.av1 {
+                if av1.emit(&unit.data, ts_ms, unit.keyframe, &mut self.sink).is_none() {
+                    let failures = self.counters.failed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if failures.is_power_of_two() { log::warn!("AV1: missing sequence header or invalid OBU"); }
+                }
+                continue;
+            }
             let Some(frame) = AnnexB::parse(&unit.data, self.hevc) else {
                 continue;
             };
@@ -966,6 +990,15 @@ mod tests {
         let (hardware, packets) = encode_ten(EncoderKind::H264Software).expect("software H.264");
         assert_eq!(hardware, Some(false));
         assert_header_then_keyframe(&packets);
+    }
+
+    #[test]
+    fn av1_hardware_produces_enhanced_rtmp_when_available() {
+        let Some((hardware, packets)) = encode_ten(EncoderKind::Av1Hardware) else { return };
+        assert_eq!(hardware, Some(true));
+        assert_header_then_keyframe(&packets);
+        assert_eq!(&packets[0].data[..6], b"\x90av01\x81");
+        assert_eq!(&packets[1].data[..5], b"\x91av01");
     }
 
     #[test]

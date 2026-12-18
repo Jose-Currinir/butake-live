@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+mod av1;
 pub mod audio;
 #[cfg_attr(windows, path = "windows/browser.rs")]
 pub mod browser;

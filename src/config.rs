@@ -165,7 +165,7 @@ impl Platform {
         }
     }
 
-    pub fn supports_hevc(self) -> bool {
+    pub fn supports_enhanced_rtmp(self) -> bool {
         matches!(self, Platform::YouTube | Platform::Custom)
     }
 
@@ -272,14 +272,20 @@ impl Destination {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncoderKind {
     /// H.264 por hardware (VideoToolbox, Apple Silicon / Intel QSV).
+    #[cfg_attr(not(windows), serde(alias = "Av1Hardware"))]
     H264Hardware,
     /// H.264 por software (VideoToolbox, sin aceleración).
     H264Software,
     /// HEVC por hardware (Enhanced RTMP; sólo algunas plataformas).
     HevcHardware,
+    #[cfg(windows)]
+    Av1Hardware,
 }
 
 impl EncoderKind {
+    #[cfg(windows)]
+    pub const ALL: [EncoderKind; 4] = [Self::H264Hardware, Self::H264Software, Self::HevcHardware, Self::Av1Hardware];
+    #[cfg(not(windows))]
     pub const ALL: [EncoderKind; 3] =
         [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
 
@@ -288,6 +294,7 @@ impl EncoderKind {
         match self {
             EncoderKind::H264Hardware => "Media Foundation H.264 (hardware)",
             EncoderKind::H264Software => "Media Foundation H.264 (software)",
+            Self::Av1Hardware => "Media Foundation AV1 (hardware, Enhanced RTMP)",
             EncoderKind::HevcHardware => "Media Foundation HEVC (hardware, Enhanced RTMP)",
         }
     }
@@ -299,6 +306,21 @@ impl EncoderKind {
             EncoderKind::H264Software => "Apple VT H.264 (software)",
             EncoderKind::HevcHardware => "Apple VT HEVC (hardware, Enhanced RTMP)",
         }
+    }
+
+    pub fn is_av1(self) -> bool {
+        #[cfg(windows)]
+        return self == Self::Av1Hardware;
+        #[cfg(not(windows))]
+        false
+    }
+
+    pub fn codec_name(self) -> &'static str {
+        if self.is_av1() { "AV1" } else if self.is_hevc() { "HEVC" } else { "H.264" }
+    }
+
+    pub fn needs_enhanced_rtmp(self) -> bool {
+        self.is_hevc() || self.is_av1()
     }
 
     pub fn is_hevc(self) -> bool {
@@ -397,14 +419,22 @@ pub enum RecordCodec {
     #[default]
     Hevc,
     /// H.264 por hardware: máxima compatibilidad en cualquier reproductor o app.
+    #[cfg_attr(not(windows), serde(alias = "Av1"))]
     H264,
+    #[cfg(windows)]
+    Av1,
 }
 
 impl RecordCodec {
+    #[cfg(windows)]
+    pub const ALL: [RecordCodec; 3] = [Self::Hevc, Self::H264, Self::Av1];
+    #[cfg(not(windows))]
     pub const ALL: [RecordCodec; 2] = [RecordCodec::Hevc, RecordCodec::H264];
 
     pub fn label(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::Av1 => tr("AV1 (requiere hardware compatible)", "AV1 (requires compatible hardware)"),
             RecordCodec::Hevc => tr("HEVC (H.265, recomendado)", "HEVC (H.265, recommended)"),
             RecordCodec::H264 => tr("H.264 (máxima compatibilidad)", "H.264 (maximum compatibility)"),
         }
@@ -412,6 +442,8 @@ impl RecordCodec {
 
     pub fn encoder_kind(self) -> EncoderKind {
         match self {
+            #[cfg(windows)]
+            Self::Av1 => EncoderKind::Av1Hardware,
             RecordCodec::Hevc => EncoderKind::HevcHardware,
             RecordCodec::H264 => EncoderKind::H264Hardware,
         }

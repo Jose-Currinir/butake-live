@@ -217,13 +217,36 @@ fn decode_props(data: &mut &[u8], depth: u32) -> Option<Vec<(String, Amf)>> {
 
 // ---------- Cuerpos de tag ----------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn fourcc(self) -> Option<&'static str> {
+        match self {
+            Self::H264 => None,
+            Self::Hevc => Some("hvc1"),
+            Self::Av1 => Some("av01"),
+        }
+    }
+}
+
+impl From<crate::config::EncoderKind> for VideoCodec {
+    fn from(kind: crate::config::EncoderKind) -> Self {
+        if kind.is_av1() { Self::Av1 } else if kind.is_hevc() { Self::Hevc } else { Self::H264 }
+    }
+}
+
 pub struct StreamInfo {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub video_kbps: u32,
     pub audio_kbps: u32,
-    pub hevc: bool,
+    pub codec: VideoCodec,
 }
 
 pub fn metadata_packet(info: &StreamInfo) -> MediaPacket {
@@ -237,9 +260,9 @@ pub fn metadata_packet(info: &StreamInfo) -> MediaPacket {
 pub fn metadata_body(info: &StreamInfo) -> Vec<u8> {
     let mut body = Vec::with_capacity(512);
     Amf::str("onMetaData").encode(&mut body);
-    let video_codec = if info.hevc {
-        // FourCC 'hvc1' como número (Enhanced RTMP).
-        Amf::Number(u32::from_be_bytes(*b"hvc1") as f64)
+    let video_codec = if let Some(tag) = info.codec.fourcc() {
+        // FourCC como número (Enhanced RTMP).
+        Amf::Number(u32::from_be_bytes(tag.as_bytes().try_into().unwrap()) as f64)
     } else {
         Amf::Number(7.0)
     };

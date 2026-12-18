@@ -166,7 +166,7 @@ impl Pipeline {
             fps: cfg.fps,
             video_kbps: cfg.bitrate_kbps,
             audio_kbps,
-            hevc: cfg.kind.is_hevc(),
+            codec: cfg.kind.into(),
         };
         let hub = Arc::new(Hub::default());
         hub.push(&flv::metadata_packet(&info.stream_info()));
@@ -202,7 +202,7 @@ struct SessionInfo {
     fps: u32,
     video_kbps: u32,
     audio_kbps: u32,
-    hevc: bool,
+    codec: crate::engine::flv::VideoCodec,
 }
 
 impl SessionInfo {
@@ -213,7 +213,7 @@ impl SessionInfo {
             fps: self.fps,
             video_kbps: self.video_kbps,
             audio_kbps: self.audio_kbps,
-            hevc: self.hevc,
+            codec: self.codec,
         }
     }
 }
@@ -1012,7 +1012,7 @@ impl Engine {
         }
         // Las plataformas verticales no aceptan HEVC: el vertical va siempre en H.264.
         let kind = match canvas {
-            Canvas::Vertical if out.encoder.is_hevc() => EncoderKind::H264Hardware,
+            Canvas::Vertical if out.encoder.needs_enhanced_rtmp() => EncoderKind::H264Hardware,
             _ => out.encoder,
         };
         let video_kbps = config.stream_bitrate(canvas);
@@ -1157,6 +1157,9 @@ impl Engine {
         let (enhanced, destinations): (Vec<_>, Vec<_>) =
             destinations.into_iter().partition(|d| d.uses_enhanced(config));
         for dest in &destinations {
+            if config.output.encoder.is_av1() && config.dest_canvas(dest) == Canvas::Main && !dest.platform.supports_enhanced_rtmp() {
+                bail!(tr("El destino no admite AV1. Elige H.264.", "Destination does not support AV1. Choose H.264."));
+            }
             super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
         }
         let groups: Vec<(Canvas, Vec<_>)> = Canvas::ALL
@@ -1206,15 +1209,15 @@ impl Engine {
     }
 
     fn broadcast_options(&self, canvas: Canvas, config: &Config) -> BroadcastOptions {
-        let hevc = self
+        let codec = self
             .inner
             .session
             .lock()
             .as_ref()
             .and_then(|s| s.pipelines[ix(canvas)].as_ref())
-            .is_some_and(|p| p.info.hevc);
+            .map_or(flv::VideoCodec::H264, |p| p.info.codec);
         BroadcastOptions {
-            hevc,
+            codec,
             auto_reconnect: config.output.auto_reconnect,
             // Un directo no se da por perdido: si la red o el servidor vuelven
             // dentro de una hora, el destino vuelve como mucho 10 s después.
@@ -1244,6 +1247,9 @@ impl Engine {
     fn add_regular_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
         if !self.is_streaming() {
             return Ok(());
+        }
+        if config.output.encoder.is_av1() && config.dest_canvas(dest) == Canvas::Main && !dest.platform.supports_enhanced_rtmp() {
+            bail!(tr("El destino no admite AV1. Elige H.264.", "Destination does not support AV1. Choose H.264."));
         }
         super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
         let canvas = config.dest_canvas(dest);
@@ -2314,7 +2320,7 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
             assert!(session.pipelines[0].is_none(), "no crea pipeline de emisión sólo por grabar");
             let rec = session.recording.as_ref().expect("codificador dedicado de grabación");
             assert_eq!(rec.kind, expected_kind);
-            assert_eq!(rec.info.hevc, expected_kind.is_hevc());
+            assert_eq!(rec.info.codec, expected_kind.into());
             assert_eq!(rec.info.video_kbps, RecordQuality::High.bitrate_kbps(1280, 720, 30).unwrap());
             assert!(rec.info.video_kbps > cfg.output.video_bitrate_kbps);
             assert!(rec.governor.is_none(), "el bitrate dinámico de red no debe degradar la grabación");

@@ -425,7 +425,7 @@ pub struct RtmpClient {
 
 impl RtmpClient {
     /// Conecta, hace el handshake y deja el stream en estado "publicando".
-    pub fn connect(server: &str, key: &str, hevc: bool) -> Result<Self> {
+    pub fn connect(server: &str, key: &str, codec: crate::engine::flv::VideoCodec) -> Result<Self> {
         let url = parse_url(server)?;
         let key = key.trim();
         if key.is_empty() {
@@ -497,8 +497,8 @@ impl RtmpClient {
             ("flashVer".to_string(), Amf::str("FMLE/3.0 (compatible; Midulive)")),
             ("tcUrl".to_string(), Amf::str(&url.tc_url)),
         ];
-        if hevc {
-            props.push(("fourCcList".to_string(), Amf::StrictArray(vec![Amf::str("hvc1")])));
+        if let Some(tag) = codec.fourcc() {
+            props.push(("fourCcList".to_string(), Amf::StrictArray(vec![Amf::str(tag)])));
         }
         client.send_command(0, &[Amf::str("connect"), Amf::Number(CONNECT_TXN), Amf::Object(props)])?;
         client.wait_result(CONNECT_TXN).context(tr("El servidor rechazó la conexión", "The server rejected the connection"))?;

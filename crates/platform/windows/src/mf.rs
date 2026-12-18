@@ -1,4 +1,4 @@
-//! Media Foundation encoders: H.264 or HEVC video and AAC audio, fed from CPU
+//! Media Foundation encoders: H.264, HEVC or AV1 video and AAC audio, fed from CPU
 //! memory. Video prefers the hardware transform (asynchronous, driven by
 //! events) and falls back to the software one (synchronous).
 
@@ -123,8 +123,14 @@ pub fn has_hevc_encoder() -> bool {
     let input = type_info(MFMediaType_Video, MFVideoFormat_NV12);
     let output = type_info(MFMediaType_Video, MFVideoFormat_HEVC);
     [true, false].into_iter().any(|hardware| {
-        enumerate(MFT_CATEGORY_VIDEO_ENCODER, enum_flags(hardware), &input, &output, None)
-            .is_ok_and(|encoders| !encoders.is_empty())
+        enumerate(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            enum_flags(hardware),
+            &input,
+            &output,
+            None,
+        )
+        .is_ok_and(|encoders| !encoders.is_empty())
     })
 }
 
@@ -465,10 +471,16 @@ fn read_sample(sample: &IMFSample) -> Result<Encoded, Error> {
 
 // ---------- Video (H.264 / HEVC) ----------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoFormat {
+    H264,
+    Hevc,
+    Av1,
+}
+
 #[derive(Clone, Debug)]
 pub struct VideoSettings {
-    /// HEVC instead of H.264.
-    pub hevc: bool,
+    pub format: VideoFormat,
     /// Try the hardware encoder first (falls back to software).
     pub hardware: bool,
     pub width: u32,
@@ -486,7 +498,7 @@ pub struct VideoSettings {
     pub low_latency: bool,
 }
 
-/// H.264 or HEVC encoder fed with NV12 frames. Output is Annex B.
+/// NV12 input. Output is Annex B for H.264/HEVC or low-overhead OBUs for AV1.
 pub struct VideoEncoder {
     transform: Transform,
     codec: Option<ICodecAPI>,
@@ -527,8 +539,12 @@ impl VideoEncoder {
             }
             match Self::open(s, true, None) {
                 Ok(encoder) => return Ok(encoder),
+                Err(e) if s.format == VideoFormat::Av1 => return Err(e),
                 Err(e) => log::info!("No hardware video encoder, using software: {e}"),
             }
+        }
+        if s.format == VideoFormat::Av1 {
+            return Err(Error::from_hresult(MF_E_TOPO_CODEC_NOT_FOUND));
         }
         Self::open(s, false, None)
     }
@@ -569,10 +585,10 @@ impl VideoEncoder {
     }
 
     fn open(s: &VideoSettings, hardware: bool, gpu: Option<Arc<Gpu>>) -> Result<Self, Error> {
-        let format = if s.hevc {
-            MFVideoFormat_HEVC
-        } else {
-            MFVideoFormat_H264
+        let format = match s.format {
+            VideoFormat::Av1 => MFVideoFormat_AV1,
+            VideoFormat::Hevc => MFVideoFormat_HEVC,
+            VideoFormat::H264 => MFVideoFormat_H264,
         };
         let mft = find_transform(
             MFT_CATEGORY_VIDEO_ENCODER,
@@ -647,7 +663,12 @@ impl VideoEncoder {
             output.SetUINT64(&MF_MT_FRAME_RATE, pack(s.fps.max(1), 1))?;
             output.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, s.profile)?;
+            let profile = if s.format == VideoFormat::Av1 {
+                eAVEncAV1VProfile_Main_420_8.0 as u32
+            } else {
+                s.profile
+            };
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
             set_bt709(&output)?;
             mft.SetOutputType(0, &output, 0)?;
 
@@ -794,6 +815,9 @@ impl VideoEncoder {
         unsafe {
             let kind = self.transform.mft.GetOutputCurrentType(0).ok()?;
             let size = kind.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).ok()?;
+            if size == 0 || size > 64 * 1024 {
+                return None;
+            }
             let mut blob = vec![0u8; size as usize];
             kind.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None)
                 .ok()?;
@@ -1028,7 +1052,11 @@ mod tests {
 
     fn settings(hevc: bool, hardware: bool) -> VideoSettings {
         VideoSettings {
-            hevc,
+            format: if hevc {
+                VideoFormat::Hevc
+            } else {
+                VideoFormat::H264
+            },
             hardware,
             width: 320,
             height: 180,
